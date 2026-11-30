@@ -6,6 +6,8 @@ import json
 import re
 import socket
 import ipaddress
+import multiprocessing
+import time
 from collections import Counter
 from urllib.parse import urljoin, urlparse
 
@@ -313,9 +315,69 @@ def collect_scripts(html_bytes: bytes, page_url: str) -> dict:
 # JSDET EXECUTION
 # ============================================================
 
-def run_jsdet(html_bytes: bytes, page_url: str) -> dict:
-    import jsdet
+def _jsdet_worker(send_conn, page_url, html, script_codes):
+    """Run JSDet in an isolated process so native/WASM crashes stay contained."""
+    try:
+        import jsdet
 
+        result = jsdet.detonate(
+            url=page_url,
+            html=html,
+            scripts=script_codes,
+            timeout_ms=JSDET_TIMEOUT,
+        )
+
+        observations = []
+        raw_json = getattr(result, "observations_json", None)
+
+        if isinstance(raw_json, str) and raw_json.strip():
+            try:
+                parsed = json.loads(raw_json)
+                if isinstance(parsed, list):
+                    observations = parsed
+            except (json.JSONDecodeError, TypeError):
+                pass
+
+        if not observations:
+            native = getattr(result, "observations", None) or []
+            for item in native:
+                observations.append({
+                    "kind": getattr(item, "kind", ""),
+                    "api": getattr(item, "api", ""),
+                    "args": getattr(item, "args", []),
+                    "result": getattr(item, "result", None),
+                })
+
+        payload = {
+            "success": True,
+            "timed_out": bool(getattr(result, "timed_out", False)),
+            "scripts_executed": int(
+                getattr(result, "scripts_executed", 0) or 0
+            ),
+            "risk_score": getattr(result, "risk_score", None),
+            "duration_us": getattr(result, "duration_us", None),
+            "observations": observations,
+            "findings": getattr(result, "findings", []) or [],
+            "errors": getattr(result, "errors", []) or [],
+        }
+
+        # Ensure native extension values can safely cross the process boundary.
+        payload = json.loads(json.dumps(payload, default=str))
+        send_conn.send(payload)
+
+    except BaseException as exc:
+        try:
+            send_conn.send({
+                "success": False,
+                "error": f"{type(exc).__name__}: {exc}",
+            })
+        except Exception:
+            pass
+    finally:
+        send_conn.close()
+
+
+def run_jsdet(html_bytes: bytes, page_url: str) -> dict:
     collected = collect_scripts(html_bytes, page_url)
 
     script_codes = [
@@ -324,53 +386,68 @@ def run_jsdet(html_bytes: bytes, page_url: str) -> dict:
         if item["code"].strip()
     ]
 
-    result = jsdet.detonate(
-        url=page_url,
-        html=collected["html"],
-        scripts=script_codes,
-        timeout_ms=JSDET_TIMEOUT,
+    context = multiprocessing.get_context("spawn")
+    receive_conn, send_conn = context.Pipe(duplex=False)
+
+    worker = context.Process(
+        target=_jsdet_worker,
+        args=(
+            send_conn,
+            page_url,
+            collected["html"],
+            script_codes,
+        ),
+        name="JSDetWorker",
     )
 
-    observations = []
+    worker.start()
+    send_conn.close()
 
-    raw_json = getattr(result, "observations_json", None)
+    # Allow JSDet's own timeout plus time for worker startup and shutdown.
+    worker_timeout = (JSDET_TIMEOUT / 1000) + 15
+    worker.join(worker_timeout)
 
-    if isinstance(raw_json, str) and raw_json.strip():
-        try:
-            parsed = json.loads(raw_json)
-            if isinstance(parsed, list):
-                observations = parsed
-        except (json.JSONDecodeError, TypeError):
-            pass
+    if worker.is_alive():
+        worker.terminate()
+        worker.join(timeout=3)
+        if worker.is_alive():
+            worker.kill()
+            worker.join(timeout=2)
+        receive_conn.close()
+        raise TimeoutError(
+            f"JSDet worker exceeded {worker_timeout:.1f} seconds"
+        )
 
-    if not observations:
-        native = getattr(result, "observations", None) or []
+    try:
+        if not receive_conn.poll(1):
+            raise RuntimeError(
+                f"JSDet worker exited without a result "
+                f"(exit code: {worker.exitcode})"
+            )
 
-        for item in native:
-            observations.append({
-                "kind": getattr(item, "kind", ""),
-                "api": getattr(item, "api", ""),
-                "args": getattr(item, "args", []),
-                "result": getattr(item, "result", None),
-            })
+        result = receive_conn.recv()
+    except EOFError as exc:
+        raise RuntimeError(
+            f"JSDet worker crashed (exit code: {worker.exitcode})"
+        ) from exc
+    finally:
+        receive_conn.close()
 
-    return {
-        "success": True,
-        "timed_out": bool(getattr(result, "timed_out", False)),
-        "scripts_executed": int(
-            getattr(result, "scripts_executed", 0) or 0
-        ),
-        "risk_score": getattr(result, "risk_score", None),
-        "duration_us": getattr(result, "duration_us", None),
-        "observations": observations,
-        "findings": getattr(result, "findings", []) or [],
-        "errors": getattr(result, "errors", []) or [],
+    if not isinstance(result, dict) or result.get("success") is not True:
+        error = result.get("error", "Unknown JSDet worker error") if isinstance(
+            result, dict
+        ) else "Invalid JSDet worker response"
+        raise RuntimeError(error)
+
+    result.update({
         "scripts": collected["scripts"],
         "warnings": collected["warnings"],
         "inline_script_count": collected["inline_script_count"],
         "external_script_count": collected["external_script_count"],
         "external_hosts": collected["external_hosts"],
-    }
+    })
+
+    return result
 
 
 # ============================================================

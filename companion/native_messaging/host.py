@@ -25,29 +25,79 @@ METRICS_FILE = METRICS_DIR / "performance_2000_urls_detailed.csv"
 class ResourceMonitor:
     def __init__(self):
         self.process = psutil.Process()
-
         self.start_time = time.perf_counter()
-        self.start_cpu = sum(self.process.cpu_times()[:2])
 
-        self.start_ram_mb = (
-            self.process.memory_info().rss / (1024 ** 2)
-        )
+        self._process_cpu = {}
+        self._process_cpu_baseline = {}
+
+        # Record CPU time at the beginning of this URL analysis.
+        for process in self._get_process_tree():
+            try:
+                identity = (process.pid, process.create_time())
+                cpu_times = process.cpu_times()
+                cpu_seconds = sum(cpu_times[:2])
+
+                self._process_cpu_baseline[identity] = cpu_seconds
+                self._process_cpu[identity] = cpu_seconds
+            except psutil.Error:
+                continue
+
+        self.start_ram_mb = self._current_tree_ram_mb()
         self.peak_ram_mb = self.start_ram_mb
 
         self._stop_event = threading.Event()
         self._thread = threading.Thread(
-            target=self._sample_ram,
+            target=self._sample_resources,
             daemon=True,
         )
         self._thread.start()
 
-    def _sample_ram(self):
-        while not self._stop_event.wait(0.05):
+    def _get_process_tree(self):
+        processes = [self.process]
+
+        try:
+            processes.extend(self.process.children(recursive=True))
+        except psutil.Error:
+            pass
+
+        return processes
+
+    def _current_tree_ram_mb(self):
+        total_bytes = 0
+
+        for process in self._get_process_tree():
             try:
-                ram_mb = self.process.memory_info().rss / (1024 ** 2)
-                self.peak_ram_mb = max(self.peak_ram_mb, ram_mb)
+                total_bytes += process.memory_info().rss
             except psutil.Error:
-                break
+                continue
+
+        return total_bytes / (1024 ** 2)
+
+    def _sample_resources(self):
+        while not self._stop_event.wait(0.05):
+            total_ram = 0
+
+            for process in self._get_process_tree():
+                try:
+                    identity = (process.pid, process.create_time())
+                    cpu_times = process.cpu_times()
+                    cpu_seconds = sum(cpu_times[:2])
+
+                    # New child processes start with a zero baseline.
+                    self._process_cpu_baseline.setdefault(identity, 0.0)
+
+                    self._process_cpu[identity] = max(
+                        self._process_cpu.get(identity, 0.0),
+                        cpu_seconds,
+                    )
+
+                    total_ram += process.memory_info().rss
+
+                except psutil.Error:
+                    continue
+
+            ram_mb = total_ram / (1024 ** 2)
+            self.peak_ram_mb = max(self.peak_ram_mb, ram_mb)
 
     def stop_without_logging(self):
         self._stop_event.set()
@@ -55,21 +105,43 @@ class ResourceMonitor:
 
     def finish(self):
         elapsed = time.perf_counter() - self.start_time
-        end_cpu = sum(self.process.cpu_times()[:2])
 
         self._stop_event.set()
         self._thread.join(timeout=1)
 
-        try:
-            end_ram_mb = (
-                self.process.memory_info().rss / (1024 ** 2)
+        end_ram_bytes = 0
+
+        for process in self._get_process_tree():
+            try:
+                identity = (process.pid, process.create_time())
+                cpu_times = process.cpu_times()
+                cpu_seconds = sum(cpu_times[:2])
+
+                self._process_cpu_baseline.setdefault(identity, 0.0)
+
+                self._process_cpu[identity] = max(
+                    self._process_cpu.get(identity, 0.0),
+                    cpu_seconds,
+                )
+
+                end_ram_bytes += process.memory_info().rss
+
+            except psutil.Error:
+                continue
+
+        total_cpu_seconds = sum(
+            max(
+                0.0,
+                cpu_seconds - self._process_cpu_baseline.get(identity, 0.0),
             )
-            self.peak_ram_mb = max(self.peak_ram_mb, end_ram_mb)
-        except psutil.Error:
-            end_ram_mb = self.start_ram_mb
+            for identity, cpu_seconds in self._process_cpu.items()
+        )
+
+        end_ram_mb = end_ram_bytes / (1024 ** 2)
+        self.peak_ram_mb = max(self.peak_ram_mb, end_ram_mb)
 
         cpu_percent = (
-            (end_cpu - self.start_cpu) / elapsed * 100
+            total_cpu_seconds / elapsed * 100
             if elapsed > 0 else 0
         )
 
@@ -193,9 +265,28 @@ def send_message(message):
             newline="",
             encoding="utf-8",
         ) as file:
+            fieldnames = [
+                "url",
+                "timestamp",
+                "final_stage",
+                "status",
+                "static_extraction_ms",
+                "static_prediction_ms",
+                "dynamic_extraction_ms",
+                "dynamic_prediction_ms",
+                "meta_prediction_ms",
+                "total_latency_ms",
+                "start_ram_mb",
+                "end_ram_mb",
+                "peak_ram_mb",
+                "peak_ram_delta_mb",
+                "avg_cpu_percent",
+            ]
+
             writer = csv.DictWriter(
                 file,
-                fieldnames=row.keys(),
+                fieldnames=fieldnames,
+                extrasaction="ignore",
             )
 
             if not file_exists:
