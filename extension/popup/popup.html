@@ -1,0 +1,51 @@
+
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Website Protection</title>
+    <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+    <div class="container">
+        <h2>Website Protection</h2>
+
+        <section class="protection-control">
+            <div>
+                <strong>Bảo vệ website</strong>
+                <p id="protection-description">Đang tải trạng thái...</p>
+            </div>
+            <label class="switch">
+                <input type="checkbox" id="protection-toggle">
+                <span class="slider"></span>
+            </label>
+        </section>
+
+        <section class="status">
+            <span id="status-indicator"></span>
+            <span id="status-text">Đang kiểm tra Python Companion...</span>
+        </section>
+
+        <button id="check-button">
+            Kiểm tra Python Companion
+        </button>
+
+        <section class="analysis">
+            <h3>Phân tích website hiện tại</h3>
+            <p id="analysis-status">Chưa có kết quả phân tích.</p>
+
+            <div id="analysis-results" hidden>
+                <p id="static-result"></p>
+                <p id="dynamic-result"></p>
+                <p id="meta-result"></p>
+                <p id="risk-result"></p>
+            </div>
+        </section>
+
+        <p id="message" role="status"></p>
+    </div>
+
+    <script src="popup.js"></script>
+</body>
+</html>

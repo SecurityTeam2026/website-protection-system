@@ -1,0 +1,9 @@
+{
+  "name": "com.website_protection.companion",
+  "description": "Website Protection Python Companion",
+  "path": "/workspaces/website-protection-system/companion/native_messaging/launch_host.sh",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://pdapmkmlkdgenfokekaggcnbjpceaoil/"
+  ]
+}
