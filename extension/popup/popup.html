@@ -1,20 +1,19 @@
-
 <!DOCTYPE html>
-<html lang="vi">
+<html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Website Protection</title>
+    <title>Malicious Website Protection</title>
     <link rel="stylesheet" href="popup.css">
 </head>
 <body>
-    <div class="container">
-        <h2>Website Protection</h2>
+    <main class="container">
+        <h1>Malicious Website Protection</h1>
 
         <section class="protection-control">
             <div>
-                <strong>Bảo vệ website</strong>
-                <p id="protection-description">Đang tải trạng thái...</p>
+                <strong>Website Protection</strong>
+                <p id="protection-description">Loading protection status...</p>
             </div>
             <label class="switch">
                 <input type="checkbox" id="protection-toggle">
@@ -22,30 +21,37 @@
             </label>
         </section>
 
-        <section class="status">
-            <span id="status-indicator"></span>
-            <span id="status-text">Đang kiểm tra Python Companion...</span>
-        </section>
-
-        <button id="check-button">
-            Kiểm tra Python Companion
-        </button>
-
         <section class="analysis">
-            <h3>Phân tích website hiện tại</h3>
-            <p id="analysis-status">Chưa có kết quả phân tích.</p>
+            <h2>Current Website Analysis</h2>
+            <p id="analysis-status">No analysis results yet.</p>
 
             <div id="analysis-results" hidden>
-                <p id="static-result"></p>
-                <p id="dynamic-result"></p>
-                <p id="meta-result"></p>
-                <p id="risk-result"></p>
+                <div id="verdict" class="verdict"></div>
+
+                <section class="probability-section">
+                    <h3>Static Analysis</h3>
+                    <div id="risk-result" class="risk-result"></div>
+                    <div id="static-result"></div>
+                </section>
+                <section id="explanation-results" hidden>
+                    <h3>Static Analysis — Top 4 Risk Factors</h3>
+                    <p class="explanation-note">The four factors contributing most to the risk score.</p>
+                    <div id="static-explanation"></div>
+                </section>
+
+                <section id="dynamic-section" class="probability-section" hidden>
+                    <h3>Dynamic Analysis</h3>
+                    <div id="dynamic-result"></div>
+                    <div id="dynamic-explanation"></div>
+                </section>
+
+                <section id="meta-section" class="probability-section" hidden>
+                    <h3>Meta-Classifier</h3>
+                    <div id="meta-result"></div>
+                </section>
             </div>
         </section>
-
-        <p id="message" role="status"></p>
-    </div>
-
+    </main>
     <script src="popup.js"></script>
 </body>
 </html>
