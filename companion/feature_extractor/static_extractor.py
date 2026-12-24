@@ -1,19 +1,13 @@
 
 from __future__ import annotations
 
-import copy
 import ipaddress
 import math
 import re
 import socket
 from collections import Counter
-from pathlib import Path
-from urllib.parse import (
-    parse_qs,
-    unquote,
-    urljoin,
-    urlparse,
-)
+from functools import lru_cache
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import requests
 import tldextract
@@ -23,12 +17,6 @@ from bs4 import BeautifulSoup
 # ============================================================
 # CONFIGURATION
 # ============================================================
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-STATIC_PACKAGE_PATH = PROJECT_ROOT / "models" / "static_model.joblib"
-
-EXPECTED_CLASSES = ["benign", "defacement", "malware", "phishing"]
-
 MAX_REDIRECTS = 5
 MAX_HTML_BYTES = 3 * 1024 * 1024
 REQUEST_TIMEOUT = (5, 12)
@@ -70,43 +58,67 @@ KNOWN_TLDS = {
     "tech", "cloud", "me", "tv", "ly", "gg",
 }
 
-BRANDS = [
-    "paypal", "google", "microsoft", "apple", "amazon",
-    "facebook", "instagram", "netflix", "whatsapp",
-    "linkedin", "twitter", "youtube", "dropbox",
-    "bankofamerica", "chase", "wellsfargo",
-]
-
-HIGH_RISK_EXTENSIONS = {
-    ".exe", ".scr", ".bat", ".cmd", ".com", ".pif",
-    ".js", ".jse", ".vbs", ".vbe", ".wsf", ".hta",
+HIGH_RISKY_EXTENSIONS = {
+    ".exe", ".scr", ".bat", ".cmd", ".pif",
+    ".jse", ".vbs", ".vbe", ".wsf", ".hta",
     ".jar", ".msi", ".dll", ".ps1", ".sh",
 }
 
 WORD_RE = re.compile(r"[a-zA-Z0-9]+")
 
+PATH_EXTENSION_RE = re.compile(
+    r"(\.[a-zA-Z0-9]{1,10})$"
+)
+
+HIDDEN_SELECTORS = (
+    '[hidden], [aria-hidden="true"], '
+    '[style*="display:none"], [style*="visibility:hidden"]'
+)
+
+EVENT_ATTRIBUTES = {
+    "onclick", "onload", "onerror", "onmouseover", "onfocus",
+}
+
+BASE64_RE = re.compile(
+    r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{40,}={0,2}"
+)
+
+DATA_URI_RE = re.compile(
+    r"data:[^,;]+;base64,", re.I
+)
+
+PASSWORD_RE = re.compile(
+    r"^password$", re.I
+)
+
+META_REFRESH_RE = re.compile(
+    r"^refresh$", re.I
+)
+
 JS_PATTERNS = {
-    "js_atob_btoa_count": re.compile(r"\b(?:atob|btoa)\s*\(", re.I),
-    "js_hex_string_count": re.compile(r"\\x[0-9a-fA-F]{2}"),
-    "js_innerhtml_count": re.compile(r"\.innerHTML\b", re.I),
-    "js_websocket_count": re.compile(r"\bWebSocket\s*\(", re.I),
-    "js_worker_count": re.compile(r"\bnew\s+Worker\s*\(", re.I),
-    "js_wasm_count": re.compile(r"\bWebAssembly\b", re.I),
+    "js_atob_btoa_count": re.compile(
+        r"\b(?:atob|btoa)\s*\(", re.I
+    ),
+    "js_hex_string_count": re.compile(
+        r"\\x[0-9a-fA-F]{2}"
+    ),
+    "js_innerhtml_count": re.compile(
+        r"\.innerHTML\b", re.I
+    ),
+    "js_websocket_count": re.compile(
+        r"\bWebSocket\s*\(", re.I
+    ),
+    "js_worker_count": re.compile(
+        r"\bnew\s+Worker\s*\(", re.I
+    ),
+    "js_wasm_count": re.compile(
+        r"\bWebAssembly\b", re.I
+    ),
     "js_timer_count": re.compile(
         r"\b(?:setTimeout|setInterval)\s*\(", re.I
     ),
     "js_vm_detection_strings": re.compile(
         r"\b(?:webdriver|phantom|selenium|headless)\b", re.I
-    ),
-    "js_crypto_mining_strings": re.compile(
-        r"\b(?:coinhive|cryptonight|cryptojacking|"
-        r"crypto-miner|miner\.start)\b", re.I
-    ),
-    "js_download_trigger": re.compile(
-        r"\b(?:download|createObjectURL)\b", re.I
-    ),
-    "js_dynamic_import_count": re.compile(
-        r"\bimport\s*\(", re.I
     ),
     "js_service_worker_count": re.compile(
         r"\bserviceWorker\b", re.I
@@ -116,17 +128,99 @@ JS_PATTERNS = {
     ),
 }
 
-HIDDEN_SELECTORS = (
-    '[hidden], [aria-hidden="true"], '
-    '[style*="display:none"], [style*="visibility:hidden"]'
+EXTRACTOR = tldextract.TLDExtract(
+    suffix_list_urls=()
 )
 
-EVENT_ATTRIBUTES = {
-    "onclick", "onload", "onerror",
-    "onmouseover", "onfocus",
-}
 
-EXTRACTOR = tldextract.TLDExtract(suffix_list_urls=())
+# ============================================================
+# EXACT 82-FEATURE SCHEMA
+# ============================================================
+
+EXPECTED_FEATURES = [
+    "hostname_length",
+    "path_length",
+    "query_length",
+    "fragment_length",
+    "hostname_is_punycode",
+    "has_username_password",
+    "port_number",
+    "num_dots",
+    "num_hyphens",
+    "num_underscores",
+    "num_at",
+    "num_question",
+    "num_percent",
+    "num_slashes",
+    "num_digits",
+    "digit_ratio",
+    "num_letters",
+    "num_url_parameters",
+    "num_path_segments",
+    "num_suspicious_words",
+    "has_shortener_domain",
+    "no_of_dollar",
+    "no_of_semicolon",
+    "no_of_space",
+    "no_of_colon",
+    "dots_path",
+    "url_entropy",
+    "total_words_url",
+    "average_length_of_words",
+    "longest_word_length",
+    "shortest_word_length",
+    "fake_tld",
+    "url_has_high_risk_extension",
+    "presence_of_free_hosting",
+    "qty_scripts",
+    "qty_iframes",
+    "qty_hidden_iframes",
+    "qty_hidden_elements",
+    "qty_forms",
+    "qty_password_inputs",
+    "form_action_external",
+    "qty_meta_refresh",
+    "qty_onclick_onload",
+    "qty_base64",
+    "qty_data_uri",
+    "dom_obfuscated_classnames",
+    "hidden_text_ratio",
+    "text_length",
+    "urgency_score",
+    "credential_request_score",
+    "sensitive_keyword_density",
+    "has_favicon_external",
+    "link_out_ratio",
+    "no_of_Images",
+    "no_of_external_links",
+    "no_of_null_links",
+    "no_of_empty_links",
+    "Risky_extensions_In_Html",
+    "presence_of_shorten_url_html",
+    "js_atob_btoa_count",
+    "js_hex_string_count",
+    "js_innerhtml_count",
+    "js_websocket_count",
+    "js_worker_count",
+    "js_wasm_count",
+    "js_timer_count",
+    "js_vm_detection_strings",
+    "js_service_worker_count",
+    "js_blob_object_url_count",
+    "domain_length",
+    "subdomain_length",
+    "suffix_length",
+    "html_length",
+    "qty_tags",
+    "qty_div",
+    "qty_span",
+    "qty_style",
+    "qty_objects",
+    "qty_embeds",
+    "qty_inputs",
+    "qty_meta",
+    "js_entropy",
+]
 
 
 # ============================================================
@@ -138,12 +232,50 @@ class FeatureExtractionError(RuntimeError):
 
 
 # ============================================================
-# URL NORMALIZATION AND VALIDATION
+# PROCESS-LOCAL HTTP SESSION
+# ============================================================
+
+_WORKER_SESSION = None
+
+
+def get_worker_session():
+    """
+    Mỗi process có HTTP Session riêng.
+    Không chia sẻ Session giữa các process.
+    """
+
+    global _WORKER_SESSION
+
+    if _WORKER_SESSION is None:
+
+        session = requests.Session()
+        session.trust_env = False
+        session.headers.update(HEADERS)
+
+        adapter = requests.adapters.HTTPAdapter(
+            pool_connections=4,
+            pool_maxsize=4,
+            max_retries=0,
+        )
+
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+
+        _WORKER_SESSION = session
+
+    return _WORKER_SESSION
+
+
+# ============================================================
+# URL NORMALIZATION
 # ============================================================
 
 def normalize_url(url: str) -> str:
+
     if not isinstance(url, str) or not url.strip():
-        raise FeatureExtractionError("URL is empty or invalid.")
+        raise FeatureExtractionError(
+            "URL is empty or invalid."
+        )
 
     url = url.strip()
 
@@ -164,13 +296,29 @@ def normalize_url(url: str) -> str:
 
     if parsed.username or parsed.password:
         raise FeatureExtractionError(
-            "URLs containing credentials are not allowed."
+            "URLs containing username/password credentials "
+            "are not fetched."
         )
+
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise FeatureExtractionError(
+            "URL contains an invalid port."
+        ) from exc
+
+    if parsed.path == "/":
+        url = parsed._replace(path="").geturl()
 
     return url
 
 
+# ============================================================
+# ENTROPY
+# ============================================================
+
 def calculate_entropy(text: str) -> float:
+
     if not text:
         return 0.0
 
@@ -183,14 +331,23 @@ def calculate_entropy(text: str) -> float:
     )
 
 
-def resolve_public_host(hostname: str) -> None:
+# ============================================================
+# DNS CACHE AND PUBLIC IP VALIDATION
+# ============================================================
+
+@lru_cache(maxsize=4096)
+def resolve_public_host(hostname: str) -> tuple[str, ...]:
+
     try:
+
         addresses = socket.getaddrinfo(
             hostname,
             None,
             type=socket.SOCK_STREAM,
         )
+
     except socket.gaierror as exc:
+
         raise FeatureExtractionError(
             f"DNS resolution failed for {hostname}: {exc}"
         ) from exc
@@ -200,7 +357,10 @@ def resolve_public_host(hostname: str) -> None:
             "Hostname did not resolve."
         )
 
+    public_addresses = set()
+
     for item in addresses:
+
         address = item[4][0].split("%")[0]
 
         try:
@@ -215,156 +375,26 @@ def resolve_public_host(hostname: str) -> None:
                 f"Blocked non-public destination: {address}"
             )
 
+        public_addresses.add(address)
 
-# ============================================================
-# SAFE HTML FETCHING
-# ============================================================
-
-def safe_fetch_html(url: str) -> tuple[bytes, str, list[str]]:
-    """
-    Fetch HTML without automatic redirects.
-    Every redirect destination is checked before requesting it.
-
-    Returns:
-        html_bytes
-        final_url
-        redirect_history
-    """
-
-    session = requests.Session()
-    session.trust_env = False
-
-    current_url = url
-    redirect_history = []
-
-    try:
-        for redirect_number in range(MAX_REDIRECTS + 1):
-            parsed = urlparse(current_url)
-            hostname = parsed.hostname
-
-            if not hostname:
-                raise FeatureExtractionError(
-                    "Invalid redirect hostname."
-                )
-
-            resolve_public_host(hostname)
-
-            try:
-                response = session.get(
-                    current_url,
-                    headers=HEADERS,
-                    timeout=REQUEST_TIMEOUT,
-                    allow_redirects=False,
-                    stream=True,
-                    verify=True,
-                )
-            except requests.RequestException as exc:
-                raise FeatureExtractionError(
-                    f"Website request failed: {exc}"
-                ) from exc
-
-            try:
-                if response.status_code in {
-                    301, 302, 303, 307, 308
-                }:
-                    location = response.headers.get("Location")
-
-                    if not location:
-                        raise FeatureExtractionError(
-                            "Redirect response has no Location header."
-                        )
-
-                    if redirect_number >= MAX_REDIRECTS:
-                        raise FeatureExtractionError(
-                            "Maximum redirect count exceeded."
-                        )
-
-                    next_url = urljoin(current_url, location)
-                    next_url = normalize_url(next_url)
-
-                    redirect_history.append(next_url)
-                    current_url = next_url
-                    continue
-
-                if response.status_code >= 400:
-                    raise FeatureExtractionError(
-                        f"Website returned HTTP {response.status_code}."
-                    )
-
-                content_type = response.headers.get(
-                    "Content-Type", ""
-                ).lower()
-
-                if content_type and not (
-                    "text/html" in content_type
-                    or "application/xhtml+xml" in content_type
-                ):
-                    raise FeatureExtractionError(
-                        f"Unsupported content type: {content_type}"
-                    )
-
-                content_length = response.headers.get("Content-Length")
-
-                if content_length:
-                    try:
-                        if int(content_length) > MAX_HTML_BYTES:
-                            raise FeatureExtractionError(
-                                "HTML response exceeds size limit."
-                            )
-                    except ValueError:
-                        pass
-
-                chunks = []
-                total_size = 0
-
-                for chunk in response.iter_content(
-                    chunk_size=65536
-                ):
-                    if not chunk:
-                        continue
-
-                    total_size += len(chunk)
-
-                    if total_size > MAX_HTML_BYTES:
-                        raise FeatureExtractionError(
-                            "HTML response exceeds size limit."
-                        )
-
-                    chunks.append(chunk)
-
-                html_bytes = b"".join(chunks)
-
-                if not html_bytes:
-                    raise FeatureExtractionError(
-                        "Website returned an empty response."
-                    )
-
-                return (
-                    html_bytes,
-                    current_url,
-                    redirect_history,
-                )
-
-            finally:
-                response.close()
-
-        raise FeatureExtractionError(
-            "Redirect processing failed."
-        )
-
-    finally:
-        session.close()
+    return tuple(sorted(public_addresses))
 
 
 # ============================================================
-# DOMAIN HELPERS
+# DOMAIN CACHE
 # ============================================================
 
+@lru_cache(maxsize=4096)
 def get_domain_parts(hostname: str):
-    return EXTRACTOR(hostname.lower().strip("."))
+
+    return EXTRACTOR(
+        (hostname or "").lower().strip(".")
+    )
 
 
+@lru_cache(maxsize=4096)
 def get_registered_domain(hostname: str) -> str:
+
     ext = get_domain_parts(hostname)
 
     return ".".join(
@@ -374,106 +404,250 @@ def get_registered_domain(hostname: str) -> str:
     )
 
 
-def is_ip_hostname(hostname: str) -> bool:
-    try:
-        ipaddress.ip_address(hostname)
-        return True
-    except ValueError:
-        return False
+# ============================================================
+# EXTERNAL URL
+# ============================================================
 
+def is_external_url(
+    link: str,
+    original_host: str,
+) -> bool:
 
-def is_external_url(link: str, original_host: str) -> bool:
     try:
+
         parsed = urlparse(link)
 
         if not parsed.hostname:
             return False
 
-        link_domain = get_registered_domain(parsed.hostname)
-        original_domain = get_registered_domain(original_host)
+        link_host = parsed.hostname.lower()
+        original_host = original_host.lower()
 
-        if not link_domain or not original_domain:
-            return (
-                parsed.hostname.lower()
-                != original_host.lower()
-            )
-
-        return (
-            link_domain.lower()
-            != original_domain.lower()
+        link_domain = get_registered_domain(
+            link_host
         )
 
+        original_domain = get_registered_domain(
+            original_host
+        )
+
+        if not link_domain or not original_domain:
+
+            return link_host != original_host
+
+        return link_domain != original_domain
+
     except Exception:
+
         return False
 
 
 # ============================================================
-# URL FEATURE EXTRACTION
+# SAFE HTML FETCHING
+# ============================================================
+
+def safe_fetch_html(
+    url: str,
+) -> tuple[bytes, str, list[str]]:
+
+    session = get_worker_session()
+
+    current_url = url
+    redirect_history = []
+
+    for redirect_number in range(MAX_REDIRECTS + 1):
+
+        hostname = urlparse(
+            current_url
+        ).hostname
+
+        if not hostname:
+
+            raise FeatureExtractionError(
+                "Invalid redirect hostname."
+            )
+
+        # Kiểm tra IP public trước mỗi request
+        resolve_public_host(hostname)
+
+        try:
+
+            response = session.get(
+                current_url,
+                timeout=REQUEST_TIMEOUT,
+                allow_redirects=False,
+                stream=True,
+                verify=True,
+            )
+
+        except requests.RequestException as exc:
+
+            raise FeatureExtractionError(
+                f"Website request failed: {exc}"
+            ) from exc
+
+        try:
+
+            if response.status_code in {
+                301, 302, 303, 307, 308
+            }:
+
+                location = response.headers.get(
+                    "Location"
+                )
+
+                if not location:
+
+                    raise FeatureExtractionError(
+                        "Redirect response has no Location header."
+                    )
+
+                if redirect_number >= MAX_REDIRECTS:
+
+                    raise FeatureExtractionError(
+                        "Maximum redirect count exceeded."
+                    )
+
+                current_url = normalize_url(
+                    urljoin(current_url, location)
+                )
+
+                redirect_history.append(
+                    current_url
+                )
+
+                continue
+
+            if response.status_code >= 400:
+
+                raise FeatureExtractionError(
+                    f"Website returned HTTP "
+                    f"{response.status_code}."
+                )
+
+            content_type = response.headers.get(
+                "Content-Type", ""
+            ).lower()
+
+            if content_type and not (
+                "text/html" in content_type
+                or "application/xhtml+xml" in content_type
+            ):
+
+                raise FeatureExtractionError(
+                    f"Unsupported content type: {content_type}"
+                )
+
+            content_length = response.headers.get(
+                "Content-Length"
+            )
+
+            if content_length:
+
+                try:
+
+                    if int(content_length) > MAX_HTML_BYTES:
+
+                        raise FeatureExtractionError(
+                            "HTML response exceeds size limit."
+                        )
+
+                except ValueError:
+                    pass
+
+            chunks = []
+            total_size = 0
+
+            for chunk in response.iter_content(
+                chunk_size=65536
+            ):
+
+                if not chunk:
+                    continue
+
+                total_size += len(chunk)
+
+                if total_size > MAX_HTML_BYTES:
+
+                    raise FeatureExtractionError(
+                        "HTML response exceeds size limit."
+                    )
+
+                chunks.append(chunk)
+
+            html_bytes = b"".join(chunks)
+
+            if not html_bytes:
+
+                raise FeatureExtractionError(
+                    "Website returned an empty response."
+                )
+
+            return (
+                html_bytes,
+                current_url,
+                redirect_history,
+            )
+
+        finally:
+            response.close()
+
+    raise FeatureExtractionError(
+        "Redirect processing failed."
+    )
+
+
+# ============================================================
+# URL FEATURES
 # ============================================================
 
 def extract_url_features(
     url: str,
-    redirect_history: list[str],
-) -> dict:
+) -> dict[str, float]:
 
     parsed = urlparse(url)
-    hostname = (parsed.hostname or "").lower()
+
+    hostname = (
+        parsed.hostname or ""
+    ).lower()
+
     ext = get_domain_parts(hostname)
 
     decoded_url = unquote(url)
     lower_url = decoded_url.lower()
 
     words = WORD_RE.findall(decoded_url)
-    word_lengths = [len(word) for word in words]
+    word_lengths = [
+        len(word) for word in words
+    ]
 
-    digit_count = sum(char.isdigit() for char in url)
-
-    subdomain = ext.subdomain.lower()
-    domain = ext.domain.lower()
-    suffix = ext.suffix.lower()
-
-    if subdomain and domain:
-        brand_subdomain = int(
-            any(brand in subdomain for brand in BRANDS)
-        )
-    else:
-        brand_subdomain = 0
-
-    brand_in_path_query = int(
-        any(
-            brand in (parsed.path + "?" + parsed.query).lower()
-            for brand in BRANDS
-        )
+    digit_count = sum(
+        char.isdigit() for char in url
     )
 
-    brand_typo_dom = int(
-        any(brand in hostname for brand in BRANDS)
-        and hostname not in {
-            brand + ".com" for brand in BRANDS
-        }
+    letter_count = sum(
+        char.isalpha() for char in url
     )
+
+    subdomain = ext.subdomain or ""
+    domain = ext.domain or ""
+    suffix = ext.suffix or ""
 
     path_extension = ""
 
     if parsed.path:
-        match = re.search(
-            r"(\.[a-zA-Z0-9]{1,10})$",
-            parsed.path,
+
+        match = PATH_EXTENSION_RE.search(
+            parsed.path
         )
 
         if match:
             path_extension = match.group(1).lower()
 
-    has_cross_domain_redirect = 0
-
-    for redirected_url in redirect_history:
-        redirected_host = (
-            urlparse(redirected_url).hostname or ""
-        ).lower()
-
-        if redirected_host != hostname:
-            has_cross_domain_redirect = 1
-            break
+    query_parameters = parse_qs(
+        parsed.query,
+        keep_blank_values=True,
+    )
 
     suspicious_count = sum(
         lower_url.count(word)
@@ -496,89 +670,102 @@ def extract_url_features(
         )
     )
 
-    query_parameters = parse_qs(
-        parsed.query,
-        keep_blank_values=True,
-    )
+    try:
+        port_number = parsed.port or 0
+    except ValueError:
+        port_number = 0
 
     return {
         "hostname_length": len(hostname),
+        "path_length": len(parsed.path),
         "query_length": len(parsed.query),
         "fragment_length": len(parsed.fragment),
-        "has_ip_hostname": int(is_ip_hostname(hostname)),
-        "hostname_is_punycode": int("xn--" in hostname),
+        "hostname_is_punycode": int(
+            "xn--" in hostname
+        ),
         "has_username_password": int(
             parsed.username is not None
             or parsed.password is not None
         ),
-        "port_number": parsed.port or 0,
+        "port_number": port_number,
         "num_dots": url.count("."),
         "num_hyphens": url.count("-"),
         "num_underscores": url.count("_"),
         "num_at": url.count("@"),
         "num_question": url.count("?"),
         "num_percent": url.count("%"),
+        "num_slashes": url.count("/"),
         "num_digits": digit_count,
         "digit_ratio": digit_count / max(len(url), 1),
+        "num_letters": letter_count,
         "num_url_parameters": len(query_parameters),
+        "num_path_segments": len([
+            p for p in parsed.path.split("/") if p
+        ]),
         "num_suspicious_words": suspicious_count,
         "has_shortener_domain": shortener,
-        "has_cross_domain_redirect": has_cross_domain_redirect,
-        "no_of_comma": url.count(","),
         "no_of_dollar": url.count("$"),
         "no_of_semicolon": url.count(";"),
         "no_of_space": url.count(" "),
         "no_of_colon": url.count(":"),
-        "has_asterisk": int("*" in url),
-        "has_or": int(bool(re.search(r"\bor\b", lower_url))),
         "dots_path": parsed.path.count("."),
         "url_entropy": calculate_entropy(url),
+        "total_words_url": len(words),
         "average_length_of_words": (
             sum(word_lengths) / len(word_lengths)
             if word_lengths else 0.0
         ),
-        "longest_word_length": max(word_lengths, default=0),
-        "shortest_word_length": min(word_lengths, default=0),
-        "brand_subdomain": brand_subdomain,
-        "brand_in_path_query": brand_in_path_query,
-        "brand_typo_dom": brand_typo_dom,
+        "longest_word_length": max(
+            word_lengths, default=0
+        ),
+        "shortest_word_length": min(
+            word_lengths, default=0
+        ),
         "fake_tld": int(
             bool(suffix)
-            and suffix.split(".")[-1] not in KNOWN_TLDS
+            and suffix.split(".")[-1].lower()
+            not in KNOWN_TLDS
         ),
         "url_has_high_risk_extension": int(
-            path_extension in HIGH_RISK_EXTENSIONS
+            path_extension in HIGH_RISKY_EXTENSIONS
         ),
         "presence_of_free_hosting": free_hosting,
-        "domain_length": len(ext.domain),
-        "suffix_length": len(ext.suffix),
+        "domain_length": len(domain),
+        "subdomain_length": len(subdomain),
+        "suffix_length": len(suffix),
     }
 
 
 # ============================================================
-# HTML FEATURE EXTRACTION
+# HTML / DOM / JAVASCRIPT FEATURES
 # ============================================================
 
 def extract_html_features(
     html_bytes: bytes,
     page_url: str,
-) -> dict:
+) -> dict[str, float]:
 
     try:
+
         html = html_bytes.decode(
             "utf-8",
             errors="replace",
         )
 
-        soup = BeautifulSoup(html, "lxml")
+        soup = BeautifulSoup(
+            html,
+            "lxml",
+        )
 
     except Exception as exc:
+
         raise FeatureExtractionError(
             f"HTML parsing failed: {exc}"
         ) from exc
 
-    parsed_page = urlparse(page_url)
-    original_host = parsed_page.hostname or ""
+    original_host = (
+        urlparse(page_url).hostname or ""
+    )
 
     all_nodes = soup.find_all(True)
 
@@ -591,18 +778,23 @@ def extract_html_features(
     forms = soup.find_all("form")
     anchors = soup.find_all("a", href=True)
 
-    hidden_elements = soup.select(HIDDEN_SELECTORS)
+    hidden_elements = soup.select(
+        HIDDEN_SELECTORS
+    )
 
     hidden_iframes = [
         iframe
         for iframe in iframes
-        if iframe.has_attr("hidden")
-        or iframe.get("aria-hidden") == "true"
+        if (
+            iframe.has_attr("hidden")
+            or iframe.get("aria-hidden") == "true"
+        )
     ]
 
     js_parts = []
 
     for script in scripts:
+
         script_text = (
             script.string
             or script.get_text(" ", strip=False)
@@ -611,8 +803,19 @@ def extract_html_features(
         if script_text:
             js_parts.append(script_text)
 
+    qty_onclick_onload = 0
+
     for node in all_nodes:
+
+        if (
+            node.has_attr("onclick")
+            or node.has_attr("onload")
+        ):
+
+            qty_onclick_onload += 1
+
         for attribute in EVENT_ATTRIBUTES:
+
             value = node.get(attribute)
 
             if value:
@@ -625,74 +828,71 @@ def extract_html_features(
         for name, pattern in JS_PATTERNS.items()
     }
 
-    qty_onclick_onload = sum(
-        int(
-            node.has_attr("onclick")
-            or node.has_attr("onload")
-        )
-        for node in all_nodes
-    )
-
     qty_base64 = len(
-        re.findall(
-            r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{40,}={0,2}",
-            html,
-        )
+        BASE64_RE.findall(html)
     )
 
     qty_data_uri = len(
-        re.findall(
-            r"data:[^,;]+;base64,",
-            html,
-            re.I,
-        )
+        DATA_URI_RE.findall(html)
     )
 
     password_inputs = soup.find_all(
         "input",
-        attrs={"type": re.compile(r"^password$", re.I)},
+        attrs={"type": PASSWORD_RE},
     )
 
-    external_links = [
-        anchor
-        for anchor in anchors
-        if is_external_url(
-            anchor["href"],
-            original_host,
-        )
-    ]
+    external_links = []
+    null_links = []
+    empty_links = []
 
-    null_links = [
-        anchor
-        for anchor in anchors
-        if anchor["href"].strip().lower() in {
+    for anchor in anchors:
+
+        href = anchor.get("href", "").strip()
+        href_lower = href.lower()
+
+        if not href:
+
+            empty_links.append(anchor)
+            continue
+
+        if href_lower in {
             "#",
             "javascript:void(0)",
             "javascript:;",
-        }
-    ]
+        }:
 
-    empty_links = [
-        anchor
-        for anchor in anchors
-        if not anchor["href"].strip()
-    ]
+            null_links.append(anchor)
+
+        if is_external_url(
+            href,
+            original_host,
+        ):
+
+            external_links.append(anchor)
 
     form_action_external = 0
 
     for form in forms:
-        action = form.get("action", "").strip()
+
+        action = form.get(
+            "action", ""
+        ).strip()
 
         if action and is_external_url(
             urljoin(page_url, action),
             original_host,
         ):
+
             form_action_external = 1
             break
 
     favicon_external = 0
 
-    for link in soup.find_all("link", href=True):
+    for link in soup.find_all(
+        "link",
+        href=True,
+    ):
+
         rel = link.get("rel", [])
 
         rel_text = (
@@ -701,23 +901,18 @@ def extract_html_features(
             else str(rel).lower()
         )
 
-        if "icon" in rel_text:
-            if is_external_url(
-                urljoin(page_url, link["href"]),
-                original_host,
-            ):
-                favicon_external = 1
-                break
+        if "icon" in rel_text and is_external_url(
+            urljoin(page_url, link["href"]),
+            original_host,
+        ):
+
+            favicon_external = 1
+            break
 
     qty_meta_refresh = len(
         soup.find_all(
             "meta",
-            attrs={
-                "http-equiv": re.compile(
-                    r"^refresh$",
-                    re.I,
-                )
-            },
+            attrs={"http-equiv": META_REFRESH_RE},
         )
     )
 
@@ -726,11 +921,15 @@ def extract_html_features(
         for element in hidden_elements
     )
 
-    visible_soup = copy.copy(soup)
+    visible_soup = BeautifulSoup(
+        html,
+        "lxml",
+    )
 
     for tag in visible_soup(
         ["script", "style", "noscript", "template"]
     ):
+
         tag.decompose()
 
     visible_text_raw = visible_soup.get_text(
@@ -738,14 +937,11 @@ def extract_html_features(
         strip=True,
     )
 
-    visible_text_length = len(visible_text_raw)
+    text_length = len(visible_text_raw)
 
     hidden_text_ratio = (
         hidden_text_length
-        / max(
-            hidden_text_length + visible_text_length,
-            1,
-        )
+        / max(hidden_text_length + text_length, 1)
     )
 
     visible_text = visible_text_raw.lower()
@@ -793,9 +989,9 @@ def extract_html_features(
 
     html_lower = html.lower()
 
-    risky_extensions_in_html = sum(
+    Risky_extensions_In_Html = sum(
         html_lower.count(extension)
-        for extension in HIGH_RISK_EXTENSIONS
+        for extension in HIGH_RISKY_EXTENSIONS
     )
 
     presence_of_shorten_url_html = int(
@@ -805,17 +1001,24 @@ def extract_html_features(
         )
     )
 
-    dom_obfuscated_classnames = sum(
-        1
-        for node in all_nodes
-        for class_name in node.get("class", [])
-        if (
-            len(class_name) >= 20
-            or bool(re.search(r"[0-9]{4,}", class_name))
-        )
-    )
+    dom_obfuscated_classnames = 0
+
+    for node in all_nodes:
+
+        for class_name in node.get("class", []):
+
+            if (
+                len(class_name) >= 20
+                or re.search(
+                    r"[0-9]{4,}",
+                    class_name,
+                )
+            ):
+
+                dom_obfuscated_classnames += 1
 
     return {
+        "qty_scripts": len(scripts),
         "qty_iframes": len(iframes),
         "qty_hidden_iframes": len(hidden_iframes),
         "qty_hidden_elements": len(hidden_elements),
@@ -828,6 +1031,7 @@ def extract_html_features(
         "qty_data_uri": qty_data_uri,
         "dom_obfuscated_classnames": dom_obfuscated_classnames,
         "hidden_text_ratio": hidden_text_ratio,
+        "text_length": text_length,
         "urgency_score": urgency_score,
         "credential_request_score": credential_request_score,
         "sensitive_keyword_density": sensitive_keyword_density,
@@ -837,7 +1041,7 @@ def extract_html_features(
         "no_of_external_links": len(external_links),
         "no_of_null_links": len(null_links),
         "no_of_empty_links": len(empty_links),
-        "Risky_extensions_In_Html": risky_extensions_in_html,
+        "Risky_extensions_In_Html": Risky_extensions_In_Html,
         "presence_of_shorten_url_html": presence_of_shorten_url_html,
         "js_atob_btoa_count": js_counts["js_atob_btoa_count"],
         "js_hex_string_count": js_counts["js_hex_string_count"],
@@ -847,118 +1051,67 @@ def extract_html_features(
         "js_wasm_count": js_counts["js_wasm_count"],
         "js_timer_count": js_counts["js_timer_count"],
         "js_vm_detection_strings": js_counts["js_vm_detection_strings"],
-        "js_crypto_mining_strings": js_counts["js_crypto_mining_strings"],
-        "js_download_trigger": js_counts["js_download_trigger"],
-        "js_dynamic_import_count": js_counts["js_dynamic_import_count"],
         "js_service_worker_count": js_counts["js_service_worker_count"],
         "js_blob_object_url_count": js_counts["js_blob_object_url_count"],
+        "html_length": len(html),
+        "qty_tags": len(all_nodes),
         "qty_div": tag_counts.get("div", 0),
         "qty_span": tag_counts.get("span", 0),
         "qty_style": tag_counts.get("style", 0),
         "qty_objects": tag_counts.get("object", 0),
         "qty_embeds": tag_counts.get("embed", 0),
-        "qty_audio": tag_counts.get("audio", 0),
-        "qty_video": tag_counts.get("video", 0),
         "qty_inputs": tag_counts.get("input", 0),
+        "qty_meta": tag_counts.get("meta", 0),
         "js_entropy": calculate_entropy(js_text),
     }
 
 
 # ============================================================
-# STATIC MODEL FEATURE SCHEMA
+# SHARED EXTRACTION API
 # ============================================================
-
-def get_expected_feature_names() -> list[str]:
-    """
-    Load feature order from the original Static Model package.
-    This file is used only for metadata, not for inference.
-    """
-
-    import joblib
-
-    if not STATIC_PACKAGE_PATH.exists():
-        raise FeatureExtractionError(
-            f"Static model metadata not found: {STATIC_PACKAGE_PATH}"
-        )
-
-    package = joblib.load(STATIC_PACKAGE_PATH)
-
-    feature_names = package.get("feature_names")
-
-    if not isinstance(feature_names, (list, tuple)):
-        raise FeatureExtractionError(
-            "Static model feature_names metadata is invalid."
-        )
-
-    names = list(feature_names)
-
-    if len(names) != 84 or len(set(names)) != 84:
-        raise FeatureExtractionError(
-            "Expected exactly 84 unique Static Model features."
-        )
-
-    return names
-
-
-# ============================================================
-# SHARED STATIC EXTRACTION
-# ============================================================
-
 def _extract_static_data(url: str) -> dict:
     """
-    Internal shared extraction routine.
-
-    Downloads the main HTML exactly once and calculates
-    the original 84 Static Model features.
+    Extract and validate exactly 82 static features.
     """
 
     normalized_url = normalize_url(url)
 
-    html_bytes, final_url, redirect_history = safe_fetch_html(
-        normalized_url
-    )
-
-    url_features = extract_url_features(
-        normalized_url,
-        redirect_history,
-    )
-
-    html_features = extract_html_features(
-        html_bytes,
-        final_url,
+    html_bytes, final_url, redirect_history = (
+        safe_fetch_html(normalized_url)
     )
 
     features = {}
-    features.update(url_features)
-    features.update(html_features)
 
-    expected_names = get_expected_feature_names()
+    features.update(
+        extract_url_features(normalized_url)
+    )
+
+    features.update(
+        extract_html_features(
+            html_bytes,
+            final_url,
+        )
+    )
 
     missing = [
-        name
-        for name in expected_names
+        name for name in EXPECTED_FEATURES
         if name not in features
     ]
 
     unexpected = [
-        name
-        for name in features
-        if name not in expected_names
+        name for name in features
+        if name not in EXPECTED_FEATURES
     ]
 
-    if missing:
+    if missing or unexpected:
         raise FeatureExtractionError(
-            f"Missing Static Model features: {missing}"
-        )
-
-    if unexpected:
-        raise FeatureExtractionError(
-            f"Unexpected extracted features: {unexpected}"
+            "Feature schema mismatch. "
+            f"Missing={missing}; unexpected={unexpected}"
         )
 
     ordered_features = {
         name: float(features[name])
-        for name in expected_names
+        for name in EXPECTED_FEATURES
     }
 
     for name, value in ordered_features.items():
@@ -975,45 +1128,11 @@ def _extract_static_data(url: str) -> dict:
         "redirect_history": redirect_history,
     }
 
-
-# ============================================================
-# PUBLIC STATIC EXTRACTION API
-# ============================================================
-
-def extract_static_features(url: str) -> dict[str, float]:
+def extract_static_analysis_data(
+    url: str,
+) -> dict:
     """
-    Backward-compatible function.
-
-    Returns exactly 84 ordered numeric Static Model features.
-    Existing callers can continue using this function.
-    """
-
-    result = _extract_static_data(url)
-
-    return result["features"]
-
-
-def extract_static_analysis_data(url: str) -> dict:
-    """
-    Extended function for the integrated protection pipeline.
-
-    Returns:
-        features:
-            Exactly 84 ordered Static Model features.
-
-        html_bytes:
-            Original HTML bytes for Dynamic Analysis.
-
-        original_url:
-            Normalized requested URL.
-
-        final_url:
-            Final URL after redirects.
-
-        redirect_history:
-            List of redirect destinations.
-
-    The HTML is kept in Python memory and is not sent to Extension.
+    Return 82 features plus HTML and URL metadata.
     """
 
     return _extract_static_data(url)
@@ -1024,11 +1143,13 @@ def extract_static_analysis_data(url: str) -> dict:
 # ============================================================
 
 if __name__ == "__main__":
+
     import argparse
 
     parser = argparse.ArgumentParser(
         description=(
-            "Extract 84 Static Model features from a URL."
+            "Optimized static URL feature extractor "
+            "with 82 features."
         )
     )
 
@@ -1040,23 +1161,36 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     try:
-        result = extract_static_analysis_data(args.url)
+
+        result = extract_static_analysis_data(
+            args.url
+        )
 
         features = result["features"]
 
         print(
-            f"Extracted {len(features)} Static features successfully."
+            f"Extracted {len(features)} features successfully."
         )
 
-        print(f"Final URL: {result['final_url']}")
+        print(
+            f"Final URL: {result['final_url']}"
+        )
+
         print(
             f"HTML size: {len(result['html_bytes'])} bytes"
         )
 
-        for index, (name, value) in enumerate(features.items()):
-            print(f"{index:02d} {name}: {value}")
+        for index, (name, value) in enumerate(
+            features.items(),
+            start=1,
+        ):
+
+            print(
+                f"{index:02d}. {name}: {value}"
+            )
 
     except FeatureExtractionError as exc:
+
         raise SystemExit(
             f"Feature extraction failed: {exc}"
         )
