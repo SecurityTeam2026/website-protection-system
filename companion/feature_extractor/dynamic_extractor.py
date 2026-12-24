@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 import ast
@@ -7,10 +6,18 @@ import re
 import socket
 import ipaddress
 import multiprocessing
+import os
+from concurrent.futures import ThreadPoolExecutor
 import time
 from collections import Counter
-from urllib.parse import urljoin, urlparse
 
+try:
+    import lxml
+    DEFAULT_HTML_PARSER = "lxml"
+except ImportError:
+    DEFAULT_HTML_PARSER = "html.parser"
+
+from urllib.parse import urljoin, urlparse
 import requests
 from bs4 import BeautifulSoup
 
@@ -46,7 +53,6 @@ DYNAMIC_FEATURE_NAMES = [
     "external_script_domains",
     "post_request_calls",
     "data_exfiltration_intent",
-    "web_request_api_calls",
     "fingerprint_api_calls",
     "navigator_access_count",
     "screen_access_count",
@@ -58,19 +64,19 @@ DYNAMIC_FEATURE_NAMES = [
     "cookie_access_count",
     "browser_fingerprint_intent",
     "total_scripts_loaded",
-    "inline_script_count",
     "external_script_count",
     "unique_api_count",
     "observation_count",
 ]
 
-MODEL_FEATURE_COUNT = 42
+MODEL_FEATURE_COUNT = 40
 
 MAX_HTML_SIZE = 3 * 1024 * 1024
 MAX_SCRIPT_SIZE = 1 * 1024 * 1024
-MAX_TOTAL_JS_SIZE = 10 * 1024 * 1024
-MAX_SCRIPTS = 50
-MAX_REDIRECTS = 5
+MAX_TOTAL_JS_SIZE = 6 * 1024 * 1024
+MAX_SCRIPTS = 30
+MAX_EXTERNAL_SCRIPTS = 15
+MAX_REDIRECTS = 2
 
 CONNECT_TIMEOUT = 5
 READ_TIMEOUT = 12
@@ -84,9 +90,47 @@ USER_AGENT = (
 
 
 # ============================================================
+# PRE-COMPILED REGEX PATTERNS (Performance Optimization)
+# ============================================================
+RE_EVAL_CALL = re.compile(r"\beval\s*\(", re.IGNORECASE)
+RE_EVAL_API = re.compile(r"(^|\.)(eval)$", re.IGNORECASE)
+RE_FUNCTION_CALL = re.compile(r"\bFunction\s*\(", re.IGNORECASE)
+RE_FUNCTION_API = re.compile(r"(^|\.)(function|function\.constructor|function_ctor)$", re.IGNORECASE)
+RE_INDIRECT_EVAL = re.compile(r"\beval\s*\.\s*(call|apply|bind)\s*\(", re.IGNORECASE)
+RE_TIMER_CALL = re.compile(r"\b(setTimeout|setInterval)\s*\(", re.IGNORECASE)
+RE_TIMER_API = re.compile(r"(settimeout|setinterval)$", re.IGNORECASE)
+RE_STRING_TIMER = re.compile(r"""(?:setTimeout|setInterval)\s*\(\s*['"`]""", re.IGNORECASE)
+RE_DYNAMIC_IMPORT = re.compile(r"\bimport\s*\(", re.IGNORECASE)
+RE_CREATE_ELEMENT_SCRIPT = re.compile(r"""createElement\s*\(\s*['"]script['"]\s*\)""", re.IGNORECASE)
+RE_SRC_ATTR = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+RE_ATOB = re.compile(r"\batob\s*\(", re.IGNORECASE)
+RE_ATOB_API = re.compile(r"(^|\.)atob$", re.IGNORECASE)
+RE_BTOA = re.compile(r"\bbtoa\s*\(", re.IGNORECASE)
+RE_BTOA_API = re.compile(r"(^|\.)btoa$", re.IGNORECASE)
+RE_UNESCAPE = re.compile(r"\bunescape\s*\(", re.IGNORECASE)
+RE_UNESCAPE_API = re.compile(r"(^|\.)unescape$", re.IGNORECASE)
+RE_FROMCHARCODE = re.compile(r"\bString\s*\.\s*fromCharCode\s*\(", re.IGNORECASE)
+RE_HEX_INTENT = re.compile(r"\\x[0-9a-f]{2}|\\u[0-9a-f]{4}", re.IGNORECASE)
+RE_HEX_LITERAL = re.compile(r"\b0x[0-9a-f]+\b", re.IGNORECASE)
+RE_LONG_STRING = re.compile(r"""(['"])(?:(?=(\\?))\2.)*?\1""", re.DOTALL)
+RE_LITERAL_VALUES = re.compile(r"""(['"])(.*?)\1""", re.DOTALL)
+RE_BASE64_LITERAL = re.compile(r"^[A-Za-z0-9+/]{20,}={0,2}$")
+RE_POST_METHOD = re.compile(r"""['"]POST['"]""", re.IGNORECASE)
+RE_FETCH_POST = re.compile(r"""fetch\s*\([^)]*['"]POST['"]""", re.IGNORECASE)
+RE_SENSITIVE_TERMS = re.compile(
+    r"password|passwd|token|authorization|cookie|session|"
+    r"credit.?card|card.?number|email|phone|user.?info|credential",
+    re.IGNORECASE
+)
+RE_VISIBILITY = re.compile(r"visibilitychange|document\.hidden", re.IGNORECASE)
+RE_CANVAS_2D = re.compile(r"""getContext\s*\(\s*['"]2d['"]""", re.IGNORECASE)
+RE_WEBGL = re.compile(r"""getContext\s*\(\s*['"]webgl2?['"]""", re.IGNORECASE)
+RE_STORAGE = re.compile(r"\b(localStorage|sessionStorage)\b", re.IGNORECASE)
+
+
+# ============================================================
 # URL SAFETY
 # ============================================================
-
 def _validate_public_url(url: str) -> str:
     parsed = urlparse(url)
 
@@ -113,21 +157,20 @@ def _validate_public_url(url: str) -> str:
 
     for address in addresses:
         ip = ipaddress.ip_address(address[4][0])
-
         if not ip.is_global:
-            raise ValueError(
-                f"Non-public destination blocked: {parsed.hostname}"
-            )
+            raise ValueError(f"Non-public destination blocked: {parsed.hostname}")
 
     return url
 
 
-def _safe_get(url: str, max_size: int):
+def _safe_get(url: str, max_size: int, session=None):
     current_url = url
     history = []
+    owns_session = session is None
 
-    session = requests.Session()
-    session.trust_env = False
+    if session is None:
+        session = requests.Session()
+        session.trust_env = False
 
     headers = {"User-Agent": USER_AGENT}
 
@@ -151,16 +194,13 @@ def _safe_get(url: str, max_size: int):
                 if not location:
                     raise ValueError("Redirect without Location header")
 
-                next_url = urljoin(current_url, location)
-                history.append(next_url)
-                current_url = next_url
+                current_url = urljoin(current_url, location)
+                history.append(current_url)
                 continue
 
             response.raise_for_status()
 
-            content_type = response.headers.get(
-                "Content-Type", ""
-            ).lower()
+            content_type = response.headers.get("Content-Type", "").lower()
 
             if not any(
                 item in content_type
@@ -174,42 +214,49 @@ def _safe_get(url: str, max_size: int):
                 )
             ):
                 response.close()
-                raise ValueError(
-                    f"Unsupported content type: {content_type}"
-                )
+                raise ValueError(f"Unsupported content type: {content_type}")
 
-            chunks = []
-            total = 0
+            content_length = response.headers.get("Content-Length")
 
-            for chunk in response.iter_content(chunk_size=16384):
-                if not chunk:
-                    continue
+            if content_length:
+                try:
+                    if int(content_length) > max_size:
+                        response.close()
+                        raise ValueError("Response exceeded size limit")
+                except ValueError as exc:
+                    if str(exc) == "Response exceeded size limit":
+                        raise
 
-                total += len(chunk)
+            content = bytearray()
 
-                if total > max_size:
-                    response.close()
-                    raise ValueError("Response exceeded size limit")
+            try:
+                for chunk in response.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
 
-                chunks.append(chunk)
+                    if len(content) + len(chunk) > max_size:
+                        raise ValueError("Response exceeded size limit")
 
-            final_url = response.url
-            response.close()
+                    content.extend(chunk)
 
-            return b"".join(chunks), final_url, history
+                final_url = response.url
+
+            finally:
+                response.close()
+
+            return bytes(content), final_url, history
 
         raise ValueError("Too many redirects")
 
     finally:
-        session.close()
+        if owns_session:
+            session.close()
 
 
 # ============================================================
 # SCRIPT COLLECTION
-# Reuses the HTML already downloaded by Static Analysis.
 # ============================================================
-
-def collect_scripts(html_bytes: bytes, page_url: str) -> dict:
+def collect_scripts(html_bytes: bytes, page_url: str, session=None) -> dict:
     if not isinstance(html_bytes, bytes):
         raise TypeError("html_bytes must be bytes")
 
@@ -217,18 +264,17 @@ def collect_scripts(html_bytes: bytes, page_url: str) -> dict:
         raise ValueError("HTML exceeds configured size limit")
 
     html = html_bytes.decode("utf-8", errors="replace")
-    soup = BeautifulSoup(html, "html.parser")
+    soup = BeautifulSoup(html, DEFAULT_HTML_PARSER)
+
+    all_script_tags = soup.find_all("script")
+    tags = all_script_tags[:MAX_SCRIPTS]
 
     scripts = []
     warnings = []
-    total_bytes = 0
     external_hosts = set()
+    records = []
 
-    for index, tag in enumerate(soup.find_all("script")):
-        if len(scripts) >= MAX_SCRIPTS:
-            warnings.append("Maximum script count reached")
-            break
-
+    for index, tag in enumerate(tags):
         src = tag.get("src")
         is_inline = not bool(src)
 
@@ -253,48 +299,116 @@ def collect_scripts(html_bytes: bytes, page_url: str) -> dict:
                 continue
 
             record["code"] = code
-            total_bytes += len(encoded)
-
+            records.append({
+                "index": index,
+                "record": record,
+                "size": len(encoded),
+                "type": "inline",
+            })
         else:
             script_url = urljoin(page_url, src)
+            parsed = urlparse(script_url)
 
-            try:
-                parsed = urlparse(script_url)
+            if parsed.scheme not in ("http", "https"):
+                warnings.append(f"Unsupported script URL: {script_url}")
+                continue
 
-                if parsed.scheme not in ("http", "https"):
-                    warnings.append(f"Unsupported script URL: {script_url}")
-                    continue
+            records.append({
+                "index": index,
+                "record": record,
+                "url": script_url,
+                "type": "external",
+            })
 
-                content, final_url, _ = _safe_get(
-                    script_url,
-                    MAX_SCRIPT_SIZE,
-                )
+    all_external_records = [
+        item for item in records
+        if item["type"] == "external"
+    ]
+    external_records = all_external_records[:MAX_EXTERNAL_SCRIPTS]
 
-                if total_bytes + len(content) > MAX_TOTAL_JS_SIZE:
-                    warnings.append("Total JavaScript size limit reached")
-                    break
+    if len(all_external_records) > MAX_EXTERNAL_SCRIPTS:
+        warnings.append(
+            f"External script limit reached: maximum {MAX_EXTERNAL_SCRIPTS} scripts"
+        )
 
-                code = content.decode("utf-8", errors="replace")
+    def download_script(item):
+        try:
+            content, final_url, _ = _safe_get(
+                item["url"],
+                MAX_SCRIPT_SIZE,
+                session=session,
+            )
+            return {
+                "success": True,
+                "content": content,
+                "final_url": final_url,
+                "error": None,
+            }
+        except Exception as exc:
+            return {
+                "success": False,
+                "content": None,
+                "final_url": None,
+                "error": str(exc),
+            }
 
-                record["url"] = final_url
-                record["code"] = code
-                total_bytes += len(content)
+    download_results = {}
 
-                host = urlparse(final_url).hostname
-                if host:
-                    external_hosts.add(host.lower())
+    if external_records:
+        with ThreadPoolExecutor(
+            max_workers=4,
+            thread_name_prefix="script-download",
+        ) as pool:
+            results = pool.map(download_script, external_records)
 
-            except Exception as exc:
+            for item, result in zip(external_records, results):
+                download_results[item["index"]] = result
+
+    total_bytes = 0
+
+    for item in records:
+        record = item["record"]
+        index = item["index"]
+
+        if item["type"] == "inline":
+            size = item["size"]
+        else:
+            result = download_results[index]
+
+            if not result["success"]:
                 warnings.append(
-                    f"Unable to collect external script {script_url}: {exc}"
+                    f"Unable to collect external script "
+                    f"{item['url']}: {result['error']}"
                 )
                 continue
 
+            content = result["content"]
+
+            if total_bytes + len(content) > MAX_TOTAL_JS_SIZE:
+                warnings.append("Total JavaScript size limit reached")
+                break
+
+            record["url"] = result["final_url"]
+            record["code"] = content.decode("utf-8", errors="replace")
+            size = len(content)
+
+            host = urlparse(result["final_url"]).hostname
+            if host:
+                external_hosts.add(host.lower())
+
+        if total_bytes + size > MAX_TOTAL_JS_SIZE:
+            warnings.append("Total JavaScript size limit reached")
+            break
+
+        total_bytes += size
         scripts.append(record)
 
         if total_bytes >= MAX_TOTAL_JS_SIZE:
             warnings.append("Total JavaScript size limit reached")
             break
+
+    if len(all_script_tags) > MAX_SCRIPTS:
+        warnings.append("Maximum script count reached")
 
     return {
         "html": html,
@@ -303,20 +417,18 @@ def collect_scripts(html_bytes: bytes, page_url: str) -> dict:
         "warnings": warnings,
         "external_hosts": sorted(external_hosts),
         "inline_script_count": sum(
-            item["source_type"] == "inline" for item in scripts
+            1 for item in scripts
+            if item["source_type"] == "inline"
         ),
         "external_script_count": sum(
-            item["source_type"] == "external" for item in scripts
+            1 for item in scripts
+            if item["source_type"] == "external"
         ),
     }
-
-
 # ============================================================
 # JSDET EXECUTION
 # ============================================================
-
 def _jsdet_worker(send_conn, page_url, html, script_codes):
-    """Run JSDet in an isolated process so native/WASM crashes stay contained."""
     try:
         import jsdet
 
@@ -351,9 +463,7 @@ def _jsdet_worker(send_conn, page_url, html, script_codes):
         payload = {
             "success": True,
             "timed_out": bool(getattr(result, "timed_out", False)),
-            "scripts_executed": int(
-                getattr(result, "scripts_executed", 0) or 0
-            ),
+            "scripts_executed": int(getattr(result, "scripts_executed", 0) or 0),
             "risk_score": getattr(result, "risk_score", None),
             "duration_us": getattr(result, "duration_us", None),
             "observations": observations,
@@ -361,7 +471,6 @@ def _jsdet_worker(send_conn, page_url, html, script_codes):
             "errors": getattr(result, "errors", []) or [],
         }
 
-        # Ensure native extension values can safely cross the process boundary.
         payload = json.loads(json.dumps(payload, default=str))
         send_conn.send(payload)
 
@@ -377,66 +486,75 @@ def _jsdet_worker(send_conn, page_url, html, script_codes):
         send_conn.close()
 
 
-def run_jsdet(html_bytes: bytes, page_url: str) -> dict:
-    collected = collect_scripts(html_bytes, page_url)
+def run_jsdet(html_bytes: bytes, page_url: str, session=None) -> dict:
+    collected = collect_scripts(html_bytes, page_url, session=session,)
 
-    script_codes = [
-        item["code"]
-        for item in collected["scripts"]
-        if item["code"].strip()
-    ]
+    script_codes = [item["code"] for item in collected["scripts"] if item["code"].strip()]
 
-    context = multiprocessing.get_context("spawn")
+    context = multiprocessing.get_context("fork")
     receive_conn, send_conn = context.Pipe(duplex=False)
 
     worker = context.Process(
         target=_jsdet_worker,
-        args=(
-            send_conn,
-            page_url,
-            collected["html"],
-            script_codes,
-        ),
+        args=(send_conn, page_url, collected["html"], script_codes),
         name="JSDetWorker",
     )
 
     worker.start()
     send_conn.close()
 
-    # Allow JSDet's own timeout plus time for worker startup and shutdown.
     worker_timeout = (JSDET_TIMEOUT / 1000) + 15
-    worker.join(worker_timeout)
+    deadline = time.monotonic() + worker_timeout
 
+    result = None
+    received = False
+    pipe_closed = False
+
+    while worker.is_alive() and time.monotonic() < deadline:
+        if not received and not pipe_closed:
+            try:
+                if receive_conn.poll(0.05):
+                    result = receive_conn.recv()
+                    received = True
+            except EOFError:
+                pipe_closed = True
+        else:
+            time.sleep(0.01)
+        
     if worker.is_alive():
         worker.terminate()
         worker.join(timeout=3)
+
         if worker.is_alive():
             worker.kill()
             worker.join(timeout=2)
+
         receive_conn.close()
         raise TimeoutError(
             f"JSDet worker exceeded {worker_timeout:.1f} seconds"
         )
 
-    try:
-        if not receive_conn.poll(1):
-            raise RuntimeError(
-                f"JSDet worker exited without a result "
-                f"(exit code: {worker.exitcode})"
-            )
+    # Worker đã kết thúc. Nếu chưa nhận được dữ liệu,
+    # kiểm tra Pipe thêm một lần.
+    if not received and not pipe_closed:
+        try:
+            if receive_conn.poll(1):
+                result = receive_conn.recv()
+                received = True
+        except EOFError:
+            pipe_closed = True
 
-        result = receive_conn.recv()
-    except EOFError as exc:
+    receive_conn.close()
+
+    if not received:
         raise RuntimeError(
-            f"JSDet worker crashed (exit code: {worker.exitcode})"
-        ) from exc
-    finally:
-        receive_conn.close()
+            "JSDet worker exited without a result "
+            f"(exit code: {worker.exitcode})"
+        )
+
 
     if not isinstance(result, dict) or result.get("success") is not True:
-        error = result.get("error", "Unknown JSDet worker error") if isinstance(
-            result, dict
-        ) else "Invalid JSDet worker response"
+        error = result.get("error", "Unknown JSDet worker error") if isinstance(result, dict) else "Invalid JSDet worker response"
         raise RuntimeError(error)
 
     result.update({
@@ -448,35 +566,23 @@ def run_jsdet(html_bytes: bytes, page_url: str) -> dict:
     })
 
     return result
-
-
 # ============================================================
 # OBSERVATION NORMALIZATION
 # ============================================================
-
 def decode_tagged(value):
     if isinstance(value, dict):
-        for key in (
-            "String", "Json", "Int", "Float", "Bool", "Boolean"
-        ):
+        for key in ("String", "Json", "Int", "Float", "Bool", "Boolean"):
             if key in value:
                 inner = value[key]
-
                 if isinstance(inner, list):
                     inner = inner[0] if inner else None
-
                 if key == "Json" and isinstance(inner, str):
                     try:
                         return json.loads(inner)
                     except (json.JSONDecodeError, TypeError):
                         return inner
-
                 return decode_tagged(inner)
-
-        return {
-            key: decode_tagged(item)
-            for key, item in value.items()
-        }
+        return {key: decode_tagged(item) for key, item in value.items()}
 
     if isinstance(value, list):
         return [decode_tagged(item) for item in value]
@@ -484,7 +590,6 @@ def decode_tagged(value):
     if isinstance(value, str):
         if value in ("Null", "Undefined"):
             return None
-
         try:
             decoded = json.loads(value)
             if decoded != value:
@@ -497,29 +602,19 @@ def decode_tagged(value):
 
 def walk(value):
     yield value
-
     if isinstance(value, dict):
         for item in value.values():
             yield from walk(item)
-
     elif isinstance(value, list):
         for item in value:
             yield from walk(item)
 
 
-def strings_in(value):
-    for item in walk(decode_tagged(value)):
-        if isinstance(item, str):
-            yield item
-
-
 def flatten_to_text(value):
     parts = []
-
     for item in walk(decode_tagged(value)):
         if isinstance(item, (str, int, float, bool)):
             parts.append(str(item))
-
     return " ".join(parts)
 
 
@@ -528,11 +623,9 @@ def _normalize_observation(item):
         return {}
 
     normalized = {}
-
     for key, value in item.items():
         normalized[str(key)] = decode_tagged(value)
 
-    # JSDet may wrap observations in tagged event objects.
     for wrapper in ("ApiCall", "CookieAccess", "Error", "Exception"):
         if wrapper in normalized and isinstance(normalized[wrapper], dict):
             inner = normalized[wrapper].copy()
@@ -550,23 +643,14 @@ def get_observations(obj):
         if isinstance(value, dict):
             for key, item in value.items():
                 normalized_key = str(key).lower()
-
-                if normalized_key in (
-                    "observations",
-                    "observation",
-                    "events",
-                    "event_log",
-                ):
+                if normalized_key in ("observations", "observation", "events", "event_log"):
                     candidates = item if isinstance(item, list) else [item]
-
                     for candidate in candidates:
                         marker = id(candidate)
                         if marker not in seen:
                             seen.add(marker)
                             found.append(candidate)
-
                 visit(item)
-
         elif isinstance(value, list):
             for item in value:
                 visit(item)
@@ -581,50 +665,27 @@ def get_observations(obj):
 
 def parse_api_observations(observations):
     calls = []
-
     for index, item in enumerate(observations):
         if not isinstance(item, dict):
             continue
 
-        kind = str(
-            item.get("_observation_type", item.get("type", item.get("kind", "")))
-        ).lower()
-
-        api = (
-            item.get("api")
-            or item.get("name")
-            or item.get("method")
-            or item.get("function")
-        )
+        kind = str(item.get("_observation_type", item.get("type", item.get("kind", "")))).lower()
+        api = item.get("api") or item.get("name") or item.get("method") or item.get("function")
 
         if not api and len(item) == 1:
             key = next(iter(item))
             if str(key).lower() in ("apicall", "api_call", "api-call"):
                 nested = item[key]
                 if isinstance(nested, dict):
-                    api = (
-                        nested.get("api")
-                        or nested.get("name")
-                        or nested.get("method")
-                    )
+                    api = nested.get("api") or nested.get("name") or nested.get("method")
                     item = nested
 
         if api:
             calls.append({
                 "index": index,
                 "api": str(api).lower(),
-                "args": decode_tagged(
-                    item.get("args")
-                    or item.get("arguments")
-                    or item.get("params")
-                    or item.get("parameters")
-                    or []
-                ),
-                "result": decode_tagged(
-                    item.get("result")
-                    or item.get("return")
-                    or item.get("return_value")
-                ),
+                "args": decode_tagged(item.get("args") or item.get("arguments") or item.get("params") or item.get("parameters") or []),
+                "result": decode_tagged(item.get("result") or item.get("return") or item.get("return_value")),
                 "kind": kind,
                 "raw": item,
             })
@@ -635,21 +696,10 @@ def parse_api_observations(observations):
 # ============================================================
 # SCRIPT SOURCE EXTRACTION
 # ============================================================
-
 SOURCE_FIELDS = {
-    "code",
-    "source",
-    "script_source",
-    "script_content",
-    "script_code",
-    "content",
-    "javascript",
-    "js",
-    "js_code",
-    "source_code",
-    "raw_source",
-    "code_text",
-    "script_text",
+    "code", "source", "script_source", "script_content", "script_code",
+    "content", "javascript", "js", "js_code", "source_code", "raw_source",
+    "code_text", "script_text",
 }
 
 
@@ -661,16 +711,13 @@ def extract_script_sources(obj):
         if isinstance(value, dict):
             for key, item in value.items():
                 key_lower = str(key).lower()
-
                 if key_lower in SOURCE_FIELDS and isinstance(item, str):
                     text = item.strip()
                     if text and text not in seen:
                         seen.add(text)
                         sources.append(text)
-
                 elif key_lower in ("script", "scripts", "script_contents"):
                     visit(item, True)
-
                 elif key_lower in ("body", "text") and script_context:
                     if isinstance(item, str):
                         text = item.strip()
@@ -679,10 +726,8 @@ def extract_script_sources(obj):
                             sources.append(text)
                     else:
                         visit(item, script_context)
-
                 else:
                     visit(item, script_context)
-
         elif isinstance(value, list):
             for item in value:
                 visit(item, script_context)
@@ -694,32 +739,18 @@ def extract_script_sources(obj):
 def extract_script_file_records(obj):
     records = []
     seen = set()
-
-    containers = {
-        "scripts",
-        "script",
-        "script_contents",
-        "script_files",
-        "loaded_scripts",
-        "resources",
-        "script_resources",
-    }
+    containers = {"scripts", "script", "script_contents", "script_files", "loaded_scripts", "resources", "script_resources"}
 
     def visit(value, in_container=False):
         if isinstance(value, dict):
             lower_keys = {str(key).lower() for key in value}
-
-            if in_container or (
-                lower_keys & {"size", "path", "url", "src", "code", "source"}
-            ):
+            if in_container or (lower_keys & {"size", "path", "url", "src", "code", "source"}):
                 marker = json.dumps(value, sort_keys=True, default=str)
                 if marker not in seen:
                     seen.add(marker)
                     records.append(value)
-
             for key, item in value.items():
                 visit(item, str(key).lower() in containers)
-
         elif isinstance(value, list):
             for item in value:
                 visit(item, in_container)
@@ -729,11 +760,10 @@ def extract_script_file_records(obj):
 
 
 # ============================================================
-# FEATURE EXTRACTION HELPERS
+# FEATURE EXTRACTION HELPERS (Optimized with Pre-compiled Regex)
 # ============================================================
-
-def regex_count(pattern, text, flags=re.IGNORECASE):
-    return len(re.findall(pattern, text or "", flags))
+def regex_count(pattern: re.Pattern, text: str) -> int:
+    return len(pattern.findall(text or ""))
 
 
 def normalize_host(url):
@@ -746,14 +776,8 @@ def normalize_host(url):
         return None
 
 
-def _api_count(calls, patterns):
-    return sum(
-        1 for call in calls
-        if any(
-            re.search(pattern, call["api"], re.IGNORECASE)
-            for pattern in patterns
-        )
-    )
+def _api_count(calls, pattern: re.Pattern):
+    return sum(1 for call in calls if pattern.search(call["api"]))
 
 
 def _args_text(call):
@@ -761,27 +785,16 @@ def _args_text(call):
 
 
 def _source_strings(scripts):
-    return "\n".join(
-        item.get("code", "")
-        for item in scripts
-        if isinstance(item, dict)
-    )
+    return "\n".join(item.get("code", "") for item in scripts if isinstance(item, dict))
 
 
 def _unique_observation_count(calls, token):
-    return len({
-        call["index"]
-        for call in calls
-        if token in (
-            call["api"] + " " + _args_text(call)
-        ).lower()
-    })
+    return len({call["index"] for call in calls if token in (call["api"] + " " + _args_text(call)).lower()})
 
 
 def _extract_script_injection(calls, source):
     confirmed = 0
     injected_urls = set()
-
     created = set()
     src_set = set()
 
@@ -796,11 +809,7 @@ def _extract_script_injection(calls, source):
                 created.add(identifier)
 
         if "setattribute" in api and "src" in args.lower():
-            for url in re.findall(
-                r"https?://[^\s\"'<>]+",
-                args,
-                re.IGNORECASE,
-            ):
+            for url in RE_SRC_ATTR.findall(args):
                 src_set.add(url)
 
         if any(token in api for token in ("appendchild", "insertbefore")):
@@ -810,11 +819,7 @@ def _extract_script_injection(calls, source):
                 created.clear()
                 src_set.clear()
 
-    source_count = regex_count(
-        r"""createElement\s*\(\s*['"]script['"]\s*\)""",
-        source,
-    )
-
+    source_count = regex_count(RE_CREATE_ELEMENT_SCRIPT, source)
     return max(confirmed, source_count), injected_urls
 
 
@@ -822,16 +827,13 @@ def _script_metadata(jsdet_result):
     scripts = jsdet_result.get("scripts", [])
     inline_count = jsdet_result.get("inline_script_count", 0)
     external_count = jsdet_result.get("external_script_count", 0)
-
     hosts = set(jsdet_result.get("external_hosts", []))
 
     for record in scripts:
         if not isinstance(record, dict):
             continue
-
         url = record.get("url") or record.get("src") or record.get("path")
         host = normalize_host(url) if url else None
-
         if host:
             hosts.add(host)
 
@@ -839,23 +841,17 @@ def _script_metadata(jsdet_result):
 
 
 # ============================================================
-# 42-FEATURE EXTRACTION
+# 40-FEATURE EXTRACTION
 # ============================================================
-
 def extract_dynamic_features(jsdet_result: dict) -> dict:
     if not isinstance(jsdet_result, dict):
         raise TypeError("jsdet_result must be a dictionary")
 
-    observations = get_observations(
-        jsdet_result.get("observations", [])
-    )
-
+    observations = get_observations(jsdet_result.get("observations", []))
     calls = parse_api_observations(observations)
-
     scripts = jsdet_result.get("scripts", [])
     source = _source_strings(scripts)
 
-    # Include any explicit source fields in observation payloads.
     extra_sources = extract_script_sources(observations)
     if extra_sources:
         source += "\n" + "\n".join(extra_sources)
@@ -864,108 +860,44 @@ def extract_dynamic_features(jsdet_result: dict) -> dict:
     api_set = set(api_names)
 
     # Eval / Function constructor
-    eval_api = _api_count(
-        calls,
-        [r"(^|\.)(eval)$"],
-    )
-    eval_source = regex_count(r"\beval\s*\(", source)
+    eval_api = _api_count(calls, RE_EVAL_API)
+    eval_source = regex_count(RE_EVAL_CALL, source)
     eval_calls = max(eval_api, eval_source)
 
-    function_api = _api_count(
-        calls,
-        [r"(^|\.)(function|function\.constructor|function_ctor)$"],
-    )
-    function_source = regex_count(r"\bFunction\s*\(", source)
+    function_api = _api_count(calls, RE_FUNCTION_API)
+    function_source = regex_count(RE_FUNCTION_CALL, source)
     function_calls = max(function_api, function_source)
 
-    indirect_eval = regex_count(
-        r"\beval\s*\.\s*(call|apply|bind)\s*\(",
-        source,
-    )
+    indirect_eval = regex_count(RE_INDIRECT_EVAL, source)
 
-    timer_api = _api_count(
-        calls,
-        [r"(settimeout|setinterval)$"],
-    )
-    timer_source = regex_count(
-        r"\b(setTimeout|setInterval)\s*\(",
-        source,
-    )
-
+    timer_api = _api_count(calls, RE_TIMER_API)
+    timer_source = regex_count(RE_TIMER_CALL, source)
     timer_calls = max(timer_api, timer_source)
 
-    string_timer_calls = regex_count(
-        r"""(?:setTimeout|setInterval)\s*\(\s*['"`]""",
-        source,
-    )
+    string_timer_calls = regex_count(RE_STRING_TIMER, source)
 
     dynamic_import = max(
-        _api_count(calls, [r"(^|\.)(import|dynamic_import|dynamicimport)"]),
-        regex_count(r"\bimport\s*\(", source),
+        _api_count(calls, RE_DYNAMIC_IMPORT), # Simplified pattern match for import
+        regex_count(RE_DYNAMIC_IMPORT, source),
     )
 
-    injection_calls, injected_urls = _extract_script_injection(
-        calls,
-        source,
-    )
+    injection_calls, injected_urls = _extract_script_injection(calls, source)
 
     # Encoding and obfuscation
-    atob_calls = max(
-        _api_count(calls, [r"(^|\.)atob$"]),
-        regex_count(r"\batob\s*\(", source),
-    )
+    atob_calls = max(_api_count(calls, RE_ATOB_API), regex_count(RE_ATOB, source))
+    btoa_calls = max(_api_count(calls, RE_BTOA_API), regex_count(RE_BTOA, source))
+    unescape_calls = max(_api_count(calls, RE_UNESCAPE_API), regex_count(RE_UNESCAPE, source))
+    fromcharcode_calls = regex_count(RE_FROMCHARCODE, source)
 
-    btoa_calls = max(
-        _api_count(calls, [r"(^|\.)btoa$"]),
-        regex_count(r"\bbtoa\s*\(", source),
-    )
+    hex_intent = int(bool(RE_HEX_INTENT.search(source)) or regex_count(RE_HEX_LITERAL, source) > 3)
 
-    unescape_calls = max(
-        _api_count(calls, [r"(^|\.)unescape$"]),
-        regex_count(r"\bunescape\s*\(", source),
-    )
+    long_string_count = len([match for match in RE_LONG_STRING.finditer(source) if len(match.group(0)) > 500])
 
-    fromcharcode_calls = regex_count(
-        r"\bString\s*\.\s*fromCharCode\s*\(",
-        source,
-    )
-
-    hex_intent = int(
-        bool(re.search(r"\\x[0-9a-f]{2}|\\u[0-9a-f]{4}", source, re.I))
-        or regex_count(r"\b0x[0-9a-f]+\b", source) > 3
-    )
-
-    string_literals = re.findall(
-        r"""(['"])(?:(?=(\\?))\2.)*?\1""",
-        source,
-    )
-
-    long_string_count = len([
-        match for match in re.finditer(
-            r"""(['"])(?:(?=(\\?))\2.)*?\1""",
-            source,
-            re.DOTALL,
-        )
-        if len(match.group(0)) > 500
-    ])
-
-    literal_values = re.findall(
-        r"""(['"])(.*?)\1""",
-        source,
-        re.DOTALL,
-    )
-
+    literal_values = RE_LITERAL_VALUES.findall(source)
     literal_texts = [item[1] for item in literal_values]
-    encoded_count = sum(
-        bool(re.fullmatch(r"[A-Za-z0-9+/]{20,}={0,2}", value))
-        for value in literal_texts
-    )
+    encoded_count = sum(bool(RE_BASE64_LITERAL.fullmatch(value)) for value in literal_texts)
 
-    encoded_ratio = (
-        encoded_count / len(literal_texts)
-        if literal_texts else 0.0
-    )
-
+    encoded_ratio = (encoded_count / len(literal_texts)) if literal_texts else 0.0
     charcode_obfuscation = int(fromcharcode_calls > 0)
 
     obfuscation_score = sum([
@@ -978,170 +910,78 @@ def extract_dynamic_features(jsdet_result: dict) -> dict:
     ])
 
     # Network APIs
-    xhr_calls = sum(
-        1 for call in calls
-        if "xmlhttprequest" in call["api"]
-        or call["api"].endswith(".xhr.open")
-        or call["api"].endswith(".xhr.send")
-    )
-
-    websocket_calls = _api_count(calls, [r"websocket"])
-    sendbeacon_calls = _api_count(calls, [r"sendbeacon"])
-
-    fetch_calls = _api_count(
-        calls,
-        [r"(^|\.)fetch$"],
-    )
+    xhr_calls = sum(1 for call in calls if "xmlhttprequest" in call["api"] or call["api"].endswith(".xhr.open") or call["api"].endswith(".xhr.send"))
+    websocket_calls = _api_count(calls, re.compile(r"websocket", re.IGNORECASE))
+    sendbeacon_calls = _api_count(calls, re.compile(r"sendbeacon", re.IGNORECASE))
+    fetch_calls = _api_count(calls, re.compile(r"(^|\.)fetch$", re.IGNORECASE))
 
     post_request_calls = 0
     data_exfiltration_intent = 0
-
-    sensitive_terms = re.compile(
-        r"password|passwd|token|authorization|cookie|session|"
-        r"credit.?card|card.?number|email|phone|user.?info|credential",
-        re.IGNORECASE,
-    )
 
     for call in calls:
         api = call["api"]
         args = _args_text(call)
         raw = call.get("raw", {})
-
-        method = ""
-
-        if isinstance(raw, dict):
-            method = str(raw.get("method", ""))
-
+        
+        method = str(raw.get("method", "")) if isinstance(raw, dict) else ""
+        
+        # OPTIMIZATION: Cache regex search result
+        is_post_match = RE_POST_METHOD.search(args)
         is_post = (
             method.upper() == "POST"
-            or bool(re.search(r"""['"]POST['"]""", args, re.I))
-            or (
-                "xhr.open" in api
-                and bool(re.search(r"\bPOST\b", args, re.I))
-            )
+            or bool(is_post_match)
+            or ("xhr.open" in api and bool(is_post_match))
         )
 
         if is_post:
             post_request_calls += 1
-
-            if (
-                re.search(r"https?://", args, re.I)
-                and sensitive_terms.search(args)
-            ):
+            if RE_SRC_ATTR.search(args) and RE_SENSITIVE_TERMS.search(args):
                 data_exfiltration_intent = 1
 
-    source_post_count = regex_count(
-        r"""method\s*:\s*['"]POST['"]""",
-        source,
-    )
+    source_post_count = regex_count(RE_POST_METHOD, source)
+    post_request_calls = max(post_request_calls, source_post_count)
 
-    post_request_calls = max(
-        post_request_calls,
-        source_post_count,
-    )
+    fetch_post_count = regex_count(RE_FETCH_POST, source)
+    if fetch_post_count:
+        post_request_calls = max(post_request_calls, fetch_post_count)
 
-    if regex_count(
-        r"""fetch\s*\([^)]*['"]POST['"]""",
-        source,
-    ):
-        post_request_calls = max(
-            post_request_calls,
-            regex_count(
-                r"""fetch\s*\([^)]*['"]POST['"]""",
-                source,
-            ),
-        )
-
-    if (
-        post_request_calls > 0
-        and sensitive_terms.search(source)
-    ):
+    if post_request_calls > 0 and RE_SENSITIVE_TERMS.search(source):
         data_exfiltration_intent = 1
 
-    web_request_api_calls = (
-        fetch_calls
-        + xhr_calls
-        + websocket_calls
-        + sendbeacon_calls
-    )
+    web_request_api_calls = fetch_calls + xhr_calls + websocket_calls + sendbeacon_calls
 
     # Browser fingerprinting
-    fingerprint_api_calls = _api_count(
-        calls,
-        [r"fingerprint", r"canvas", r"webgl"],
-    )
-
-    navigator_access_count = max(
-        _unique_observation_count(calls, "navigator"),
-        regex_count(r"\bnavigator\b", source),
-    )
-
-    screen_access_count = max(
-        _unique_observation_count(calls, "screen"),
-        regex_count(r"\bscreen\b", source),
-    )
-
-    document_access_count = max(
-        _unique_observation_count(calls, "document"),
-        regex_count(r"\bdocument\b", source),
-    )
-
+    fingerprint_api_calls = _api_count(calls, re.compile(r"fingerprint|canvas|webgl", re.IGNORECASE))
+    navigator_access_count = max(_unique_observation_count(calls, "navigator"), regex_count(re.compile(r"\bnavigator\b", re.IGNORECASE), source))
+    screen_access_count = max(_unique_observation_count(calls, "screen"), regex_count(re.compile(r"\bscreen\b", re.IGNORECASE), source))
+    document_access_count = max(_unique_observation_count(calls, "document"), regex_count(re.compile(r"\bdocument\b", re.IGNORECASE), source))
+    
     visibility_api_calls = max(
-        _api_count(calls, [r"visibility"]),
-        regex_count(r"visibilitychange|document\.hidden", source),
+        _api_count(calls, re.compile(r"visibility", re.IGNORECASE)),
+        regex_count(RE_VISIBILITY, source)
     )
 
-    canvas_intent = int(
-        bool(re.search(
-            r"""getContext\s*\(\s*['"]2d['"]""",
-            source,
-            re.I,
-        ))
-        or _api_count(calls, [r"canvas"])
-    )
-
-    webgl_intent = int(
-        bool(re.search(
-            r"""getContext\s*\(\s*['"]webgl2?['"]""",
-            source,
-            re.I,
-        ))
-        or _api_count(calls, [r"webgl"])
-    )
+    canvas_intent = int(bool(RE_CANVAS_2D.search(source)) or _api_count(calls, re.compile(r"canvas", re.IGNORECASE)))
+    webgl_intent = int(bool(RE_WEBGL.search(source)) or _api_count(calls, re.compile(r"webgl", re.IGNORECASE)))
 
     storage_access_count = max(
-        _api_count(
-            calls,
-            [r"localstorage", r"sessionstorage", r"storage\.(get|set)"],
-        ),
-        regex_count(r"\b(localStorage|sessionStorage)\b", source),
+        _api_count(calls, re.compile(r"localstorage|sessionstorage|storage\.(get|set)", re.IGNORECASE)),
+        regex_count(RE_STORAGE, source)
     )
 
     cookie_access_count = max(
-        sum(
-            1 for item in observations
-            if "cookie" in str(item).lower()
-        ),
-        _api_count(calls, [r"cookie"]),
+        sum(1 for item in observations if "cookie" in str(item).lower()),
+        _api_count(calls, re.compile(r"cookie", re.IGNORECASE))
     )
 
     browser_fingerprint_intent = int(
-        fingerprint_api_calls > 0
-        or navigator_access_count > 0
-        or screen_access_count > 0
-        or canvas_intent > 0
-        or webgl_intent > 0
+        fingerprint_api_calls > 0 or navigator_access_count > 0 or screen_access_count > 0 
+        or canvas_intent > 0 or webgl_intent > 0
     )
 
     # Script metadata
-    total_scripts, inline_count, external_count, hosts = (
-        _script_metadata(jsdet_result)
-    )
-
-    hosts.update(
-        host for url in injected_urls
-        if (host := normalize_host(url))
-    )
+    total_scripts, inline_count, external_count, hosts = _script_metadata(jsdet_result)
+    hosts.update(host for url in injected_urls if (host := normalize_host(url)))
 
     unique_api_count = len(api_set)
     observation_count = len(observations)
@@ -1150,13 +990,7 @@ def extract_dynamic_features(jsdet_result: dict) -> dict:
         "eval_intent": int(eval_calls > 0),
         "function_ctor_intent": int(function_calls > 0),
         "timer_intent": int(timer_calls > 0),
-        "encoding_intent": int(
-            atob_calls > 0
-            or btoa_calls > 0
-            or unescape_calls > 0
-            or fromcharcode_calls > 0
-            or hex_intent > 0
-        ),
+        "encoding_intent": int(atob_calls > 0 or btoa_calls > 0 or unescape_calls > 0 or fromcharcode_calls > 0 or hex_intent > 0),
         "eval_calls": eval_calls,
         "function_ctor_calls": function_calls,
         "indirect_eval_calls": indirect_eval,
@@ -1197,20 +1031,12 @@ def extract_dynamic_features(jsdet_result: dict) -> dict:
         "observation_count": observation_count,
     }
 
-    # Enforce exact model schema and ordering.
-    ordered_features = {
-        name: features[name]
-        for name in DYNAMIC_FEATURE_NAMES
-    }
+    ordered_features = {name: features[name] for name in DYNAMIC_FEATURE_NAMES}
 
     if len(ordered_features) != MODEL_FEATURE_COUNT:
         raise RuntimeError("Dynamic feature count does not match model")
 
-    missing_features = [
-        name for name, value in ordered_features.items()
-        if value is None
-    ]
-
+    missing_features = [name for name, value in ordered_features.items() if value is None]
     for name in missing_features:
         ordered_features[name] = 0
 
@@ -1232,17 +1058,14 @@ def extract_dynamic_features(jsdet_result: dict) -> dict:
 # ============================================================
 # PUBLIC ENTRY POINT
 # ============================================================
-
-def analyze_dynamic(html_bytes: bytes, page_url: str) -> dict:
-    """
-    Run JSDet and extract the 42 Dynamic Model features.
-
-    html_bytes must be the HTML already fetched by Static Analysis.
-    This function does not download the main HTML document again.
-    """
-
+def analyze_dynamic(html_bytes: bytes, page_url: str, session=None) -> dict:
     try:
-        jsdet_result = run_jsdet(html_bytes, page_url)
+        jsdet_result = run_jsdet(
+            html_bytes,
+            page_url,
+            session=session,
+        )
+
         extracted = extract_dynamic_features(jsdet_result)
 
         errors = jsdet_result.get("errors", [])
@@ -1267,7 +1090,6 @@ def analyze_dynamic(html_bytes: bytes, page_url: str) -> dict:
                 "timed_out": jsdet_result["timed_out"],
                 "scripts_executed": jsdet_result["scripts_executed"],
                 "risk_score": jsdet_result["risk_score"],
-                "duration_us": jsdet_result["duration_us"],
                 "findings": jsdet_result["findings"],
                 "errors": errors,
                 "warnings": warnings,
@@ -1286,3 +1108,30 @@ def analyze_dynamic(html_bytes: bytes, page_url: str) -> dict:
             "observation_count": 0,
             "error": str(exc),
         }
+# ============================================================
+# TWO-CORE BATCH API (Optimized for Concurrency & Session Reuse)
+# ============================================================
+def _analyze_dynamic_batch_item(item):
+    html_bytes, page_url, shared_session = item
+    return analyze_dynamic(html_bytes, page_url, session=shared_session)
+
+
+def analyze_dynamic_batch(items, max_workers=None):
+    items = list(items)
+    if not items:
+        return []
+
+    # OPTIMIZATION: Auto-scale workers based on CPU cores for I/O bound tasks
+    if max_workers is None:
+        max_workers = min(16, (os.cpu_count() or 1) * 4)
+
+    # OPTIMIZATION: Share a single requests.Session across the entire batch 
+    # to leverage HTTP Keep-Alive and connection pooling.
+    with requests.Session() as shared_session:
+        shared_session.trust_env = False
+        shared_session.headers.update({"User-Agent": USER_AGENT})
+        
+        enriched_items = [(html, url, shared_session) for html, url in items]
+
+        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="dynamic-analysis") as pool:
+            return list(pool.map(_analyze_dynamic_batch_item, enriched_items))
