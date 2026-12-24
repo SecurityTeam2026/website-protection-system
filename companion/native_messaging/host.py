@@ -3,12 +3,12 @@ import json
 import struct
 import sys
 import traceback
-import time
-import psutil
-import threading
-import csv
-from datetime import datetime, timezone
+import multiprocessing
 from pathlib import Path
+
+# Native Messaging protocol must use the original stdout buffer.
+PROTOCOL_OUT = sys.stdout.buffer
+sys.stdout = sys.stderr
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
@@ -16,145 +16,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 MAX_MESSAGE_SIZE = 1024 * 1024
 _predictor = None
-# Performance measurement configuration
-BENCHMARK_MODE = True
 
-METRICS_DIR = PROJECT_ROOT / "results"
-METRICS_FILE = METRICS_DIR / "performance_2000_urls_detailed.csv"
-
-class ResourceMonitor:
-    def __init__(self):
-        self.process = psutil.Process()
-        self.start_time = time.perf_counter()
-
-        self._process_cpu = {}
-        self._process_cpu_baseline = {}
-
-        # Record CPU time at the beginning of this URL analysis.
-        for process in self._get_process_tree():
-            try:
-                identity = (process.pid, process.create_time())
-                cpu_times = process.cpu_times()
-                cpu_seconds = sum(cpu_times[:2])
-
-                self._process_cpu_baseline[identity] = cpu_seconds
-                self._process_cpu[identity] = cpu_seconds
-            except psutil.Error:
-                continue
-
-        self.start_ram_mb = self._current_tree_ram_mb()
-        self.peak_ram_mb = self.start_ram_mb
-
-        self._stop_event = threading.Event()
-        self._thread = threading.Thread(
-            target=self._sample_resources,
-            daemon=True,
-        )
-        self._thread.start()
-
-    def _get_process_tree(self):
-        processes = [self.process]
-
-        try:
-            processes.extend(self.process.children(recursive=True))
-        except psutil.Error:
-            pass
-
-        return processes
-
-    def _current_tree_ram_mb(self):
-        total_bytes = 0
-
-        for process in self._get_process_tree():
-            try:
-                total_bytes += process.memory_info().rss
-            except psutil.Error:
-                continue
-
-        return total_bytes / (1024 ** 2)
-
-    def _sample_resources(self):
-        while not self._stop_event.wait(0.05):
-            total_ram = 0
-
-            for process in self._get_process_tree():
-                try:
-                    identity = (process.pid, process.create_time())
-                    cpu_times = process.cpu_times()
-                    cpu_seconds = sum(cpu_times[:2])
-
-                    # New child processes start with a zero baseline.
-                    self._process_cpu_baseline.setdefault(identity, 0.0)
-
-                    self._process_cpu[identity] = max(
-                        self._process_cpu.get(identity, 0.0),
-                        cpu_seconds,
-                    )
-
-                    total_ram += process.memory_info().rss
-
-                except psutil.Error:
-                    continue
-
-            ram_mb = total_ram / (1024 ** 2)
-            self.peak_ram_mb = max(self.peak_ram_mb, ram_mb)
-
-    def stop_without_logging(self):
-        self._stop_event.set()
-        self._thread.join(timeout=1)
-
-    def finish(self):
-        elapsed = time.perf_counter() - self.start_time
-
-        self._stop_event.set()
-        self._thread.join(timeout=1)
-
-        end_ram_bytes = 0
-
-        for process in self._get_process_tree():
-            try:
-                identity = (process.pid, process.create_time())
-                cpu_times = process.cpu_times()
-                cpu_seconds = sum(cpu_times[:2])
-
-                self._process_cpu_baseline.setdefault(identity, 0.0)
-
-                self._process_cpu[identity] = max(
-                    self._process_cpu.get(identity, 0.0),
-                    cpu_seconds,
-                )
-
-                end_ram_bytes += process.memory_info().rss
-
-            except psutil.Error:
-                continue
-
-        total_cpu_seconds = sum(
-            max(
-                0.0,
-                cpu_seconds - self._process_cpu_baseline.get(identity, 0.0),
-            )
-            for identity, cpu_seconds in self._process_cpu.items()
-        )
-
-        end_ram_mb = end_ram_bytes / (1024 ** 2)
-        self.peak_ram_mb = max(self.peak_ram_mb, end_ram_mb)
-
-        cpu_percent = (
-            total_cpu_seconds / elapsed * 100
-            if elapsed > 0 else 0
-        )
-
-        return {
-            "total_latency_ms": round(elapsed * 1000, 2),
-            "start_ram_mb": round(self.start_ram_mb, 2),
-            "end_ram_mb": round(end_ram_mb, 2),
-            "peak_ram_mb": round(self.peak_ram_mb, 2),
-            "peak_ram_delta_mb": round(
-                max(0, self.peak_ram_mb - self.start_ram_mb), 2
-            ),
-            "avg_cpu_percent": round(cpu_percent, 2),
-        }
 
 def read_exact(size):
     chunks = []
@@ -162,24 +24,16 @@ def read_exact(size):
 
     while remaining:
         chunk = sys.stdin.buffer.read(remaining)
-
         if not chunk:
             raise ValueError("Incomplete Native Messaging message")
-
         chunks.append(chunk)
         remaining -= len(chunk)
 
     return b"".join(chunks)
 
 
-_pending_monitor = None
-
-
 def read_message():
-    global _pending_monitor
-
-    _pending_monitor = None
-
+    """Read one Chrome Native Messaging frame."""
     raw_length = sys.stdin.buffer.read(4)
 
     if not raw_length:
@@ -193,118 +47,22 @@ def read_message():
     if message_length <= 0 or message_length > MAX_MESSAGE_SIZE:
         raise ValueError("Invalid message size")
 
-    monitor = ResourceMonitor() if BENCHMARK_MODE else None
-
-    try:
-        raw_message = read_exact(message_length)
-        message = json.loads(raw_message.decode("utf-8"))
-        _pending_monitor = monitor
-        return message
-    except Exception:
-        if monitor is not None:
-            monitor.stop_without_logging()
-        raise
-
-
-_active_monitor = None
-_active_url = None
-_active_stage_timings = {}
-
+    raw_message = read_exact(message_length)
+    return json.loads(raw_message.decode("utf-8"))
 
 
 def send_message(message):
-    global _active_monitor, _active_url, _active_stage_timings
-
+    """Write one Native Messaging frame."""
     encoded = json.dumps(
         message,
         ensure_ascii=False,
         allow_nan=False,
     ).encode("utf-8")
 
-    sys.stdout.buffer.write(struct.pack("<I", len(encoded)))
-    sys.stdout.buffer.write(encoded)
-    sys.stdout.buffer.flush()
+    PROTOCOL_OUT.write(struct.pack("<I", len(encoded)))
+    PROTOCOL_OUT.write(encoded)
+    PROTOCOL_OUT.flush()
 
-    if not BENCHMARK_MODE or _active_monitor is None:
-        return
-
-    stage = message.get("stage")
-    is_final = (
-        stage in ("high_static_risk", "analysis_complete")
-        or (
-            stage == "static_complete"
-            and message.get("decision") == "static_only"
-        )
-        or message.get("success") is False
-    )
-
-    if not is_final:
-        return
-
-    monitor = _active_monitor
-    url = _active_url
-
-    try:
-        metrics = monitor.finish()
-
-        METRICS_DIR.mkdir(parents=True, exist_ok=True)
-
-        row = {
-            "url": url,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "final_stage": stage,
-            "status": "success" if message.get("success") else "error",
-            **_active_stage_timings,
-            **metrics,
-        }
-
-        file_exists = METRICS_FILE.exists()
-
-        with METRICS_FILE.open(
-            "a",
-            newline="",
-            encoding="utf-8",
-        ) as file:
-            fieldnames = [
-                "url",
-                "timestamp",
-                "final_stage",
-                "status",
-                "static_extraction_ms",
-                "static_prediction_ms",
-                "dynamic_extraction_ms",
-                "dynamic_prediction_ms",
-                "meta_prediction_ms",
-                "total_latency_ms",
-                "start_ram_mb",
-                "end_ram_mb",
-                "peak_ram_mb",
-                "peak_ram_delta_mb",
-                "avg_cpu_percent",
-            ]
-
-            writer = csv.DictWriter(
-                file,
-                fieldnames=fieldnames,
-                extrasaction="ignore",
-            )
-
-            if not file_exists:
-                writer.writeheader()
-
-            writer.writerow(row)
-
-    except Exception as exc:
-        print(
-            f"Performance metrics logging failed: {exc}",
-            file=sys.stderr,
-            flush=True,
-        )
-
-    finally:
-        _active_monitor = None
-        _active_url = None
-        _active_stage_timings = {}
 
 def get_predictor():
     global _predictor
@@ -329,9 +87,91 @@ def send_error(stage, error, static=None):
 
     send_message(response)
 
+
+def _dynamic_analysis_worker(html_bytes, final_url, result_pipe):
+    """
+    Run Dynamic Analysis inside a fresh Python process.
+    JSDet will be initialized in this child process.
+    """
+    try:
+        from companion.feature_extractor.dynamic_extractor import (
+            analyze_dynamic,
+        )
+
+        result = analyze_dynamic(html_bytes, final_url)
+
+        result_pipe.send({
+            "success": True,
+            "result": result,
+        })
+
+    except Exception as exc:
+        result_pipe.send({
+            "success": False,
+            "error": str(exc),
+            "traceback": traceback.format_exc(),
+        })
+
+    finally:
+        result_pipe.close()
+
+
+def run_dynamic_in_new_process(html_bytes, final_url):
+    """
+    Create a fresh process for every Dynamic Analysis.
+    Wait for it to finish before returning.
+    """
+    ctx = multiprocessing.get_context("spawn")
+
+    receive_pipe, send_pipe = ctx.Pipe(duplex=False)
+
+    process = ctx.Process(
+        target=_dynamic_analysis_worker,
+        args=(html_bytes, final_url, send_pipe),
+        name="dynamic-jsdet-process",
+    )
+
+    process.start()
+    send_pipe.close()
+
+    try:
+        if not receive_pipe.poll(900):
+            process.terminate()
+            process.join(timeout=5)
+
+            raise TimeoutError(
+                "Dynamic Analysis process timed out after 900 seconds."
+            )
+
+        response = receive_pipe.recv()
+
+        process.join(timeout=10)
+
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=5)
+
+        if process.exitcode != 0:
+            raise RuntimeError(
+                f"Dynamic process exited with code {process.exitcode}."
+            )
+
+        if response.get("success") is not True:
+            raise RuntimeError(
+                response.get("error", "Dynamic process failed.")
+            )
+
+        return response["result"]
+
+    finally:
+        receive_pipe.close()
+
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=5)
+
+
 def analyze_static(message):
-    global _active_stage_timings
-    stage_timings = _active_stage_timings
     url = message.get("url")
 
     if not isinstance(url, str) or not url.strip():
@@ -348,13 +188,7 @@ def analyze_static(message):
             extract_static_analysis_data,
         )
 
-        stage_start = time.perf_counter()
-
         static_data = extract_static_analysis_data(url)
-
-        stage_timings["static_extraction_ms"] = round(
-            (time.perf_counter() - stage_start) * 1000, 2
-        )
 
     except Exception as exc:
         print(
@@ -365,18 +199,23 @@ def analyze_static(message):
         send_error("static_extraction", exc)
         return
 
-    # Stage 2: Run Static ML.
+    # Stage 2: Initialize models.
     try:
         predictor = get_predictor()
-        static_features = static_data["features"]
 
-        stage_start = time.perf_counter()
-
-        static_prediction = predictor.predict_static(static_features)
-
-        stage_timings["static_prediction_ms"] = round(
-            (time.perf_counter() - stage_start) * 1000, 2
+    except Exception as exc:
+        print(
+            f"Model initialization failed: {exc}",
+            file=sys.stderr,
+            flush=True,
         )
+        send_error("model_initialization", exc)
+        return
+
+    # Stage 3: Run Static ML.
+    try:
+        static_features = static_data["features"]
+        static_prediction = predictor.predict_static(static_features)
 
     except Exception as exc:
         print(
@@ -391,54 +230,56 @@ def analyze_static(message):
 
     static_response = {
         "success": True,
-        "stage": (
-            "benchmark_static_complete"
-            if BENCHMARK_MODE
-            else "static_complete"
-        ),
-        "decision": (
-            "continue_dynamic"
-            if BENCHMARK_MODE
-            else static_decision
-        ),
+        "stage": "static_complete",
+        "decision": static_decision,
         "static": static_prediction,
         "feature_count": len(static_features),
     }
 
-    # Production keeps the original Static Risk thresholds.
-    # Benchmark Mode forces Dynamic Analysis for valid Static results.
-    if not BENCHMARK_MODE:
-        if static_decision == "static_only":
-            send_message(static_response)
-            return
+    send_message(static_response)
 
-        if static_decision == "high_risk_block_dynamic":
-            send_message({
-                **static_response,
-                "stage": "high_static_risk",
-                "decision": "ask_user",
-            })
-            return
+    # Static-only decision: stop the pipeline.
+    if static_decision == "static_only":
+        final_label = static_prediction.get("label")
 
-    # Only recognized Static decisions may continue.
-    valid_decisions = {
-        "static_only",
-        "high_risk_block_dynamic",
-        "continue_dynamic",
-    }
+        final_decision = (
+            "dangerous"
+            if final_label in predictor.THREAT_CLASSES
+            else "benign"
+        )
 
-    if static_decision not in valid_decisions:
+        send_message({
+            "success": True,
+            "stage": "analysis_complete",
+            "decision": final_decision,
+            "static": static_prediction,
+            "dynamic": None,
+            "meta": None,
+            "message": "Analysis completed using Static Model only.",
+        })
+        return
+
+    # High-risk decision: stop Dynamic Analysis.
+    if static_decision == "high_risk_block_dynamic":
+        send_message({
+            "success": True,
+            "stage": "analysis_complete",
+            "decision": "dangerous",
+            "static": static_prediction,
+            "dynamic": None,
+            "meta": None,
+            "message": "Dynamic Analysis skipped due to high Static risk.",
+        })
+        return
+
+    if static_decision != "continue_dynamic":
         send_error(
             "static_failed",
             f"Unexpected Static decision: {static_decision}",
             static_prediction,
         )
         return
-
-    # Send Static result before starting Dynamic Analysis.
-    send_message(static_response)
-
-    # Stage 4: Notify Extension that Dynamic Analysis has started.
+        
     send_message({
         "success": True,
         "stage": "dynamic_started",
@@ -446,21 +287,11 @@ def analyze_static(message):
         "message": "Dynamic Analysis is in progress.",
     })
 
-    # Stage 5: Run JSDet and extract the 42 Dynamic features.
+    # Stage 4: Run Dynamic Analysis in a fresh process.
     try:
-        from companion.feature_extractor.dynamic_extractor import (
-            analyze_dynamic,
-        )
-
-        stage_start = time.perf_counter()
-
-        dynamic_analysis = analyze_dynamic(
+        dynamic_analysis = run_dynamic_in_new_process(
             static_data["html_bytes"],
             static_data["final_url"],
-        )
-
-        stage_timings["dynamic_extraction_ms"] = round(
-            (time.perf_counter() - stage_start) * 1000, 2
         )
 
     except Exception as exc:
@@ -472,29 +303,7 @@ def analyze_static(message):
         send_error("dynamic_failed", exc, static_prediction)
         return
 
-    if not isinstance(dynamic_analysis, dict):
-        send_error(
-            "dynamic_failed",
-            "Dynamic Analysis returned an invalid result.",
-            static_prediction,
-        )
-        return
-
-    if (
-        dynamic_analysis.get("success") is not True
-        or dynamic_analysis.get("is_complete") is not True
-    ):
-        send_error(
-            "dynamic_failed",
-            dynamic_analysis.get(
-                "error",
-                "Dynamic Analysis is incomplete. Prediction was skipped.",
-            ),
-            static_prediction,
-        )
-        return
-
-    # Stage 6: Strictly validate the original Dynamic model schema.
+    # Stage 5: Strictly validate the original Dynamic model schema.
     try:
         expected_names = list(predictor.dynamic_features)
         actual_names = list(dynamic_analysis["feature_names"])
@@ -513,13 +322,13 @@ def analyze_static(message):
                 "Dynamic feature dictionary does not match model schema."
             )
 
-        if len(expected_names) != 42:
-            raise ValueError(
-                f"Expected 42 Dynamic features, got {len(expected_names)}."
-            )
+        expected_count = len(expected_names)
 
-        if dynamic_analysis.get("feature_count") != 42:
-            raise ValueError("Dynamic feature count is not 42.")
+        if dynamic_analysis.get("feature_count") != expected_count:
+            raise ValueError(
+                f"Expected {expected_count} Dynamic features, "
+                f"got {dynamic_analysis.get('feature_count')}."
+            )
 
         if dynamic_analysis.get("missing_features"):
             raise ValueError("Dynamic Analysis has missing features.")
@@ -528,15 +337,9 @@ def analyze_static(message):
         send_error("dynamic_failed", exc, static_prediction)
         return
 
-    # Stage 7: Run Dynamic ML only with complete, validated features.
+    # Stage 6: Run Dynamic ML only with complete, validated features.
     try:
-        stage_start = time.perf_counter()
-
         dynamic_prediction = predictor.predict_dynamic(dynamic_features)
-
-        stage_timings["dynamic_prediction_ms"] = round(
-            (time.perf_counter() - stage_start) * 1000, 2
-        )
 
     except Exception as exc:
         print(
@@ -553,20 +356,14 @@ def analyze_static(message):
         "decision": "pending_meta",
         "static": static_prediction,
         "dynamic": dynamic_prediction,
-        "feature_count": 42,
+        "feature_count": len(expected_names),
     })
 
-    # Stage 8: Meta-Classifier runs only when both predictions exist.
+    # Stage 7: Meta-Classifier runs only when both predictions exist.
     try:
-        stage_start = time.perf_counter()
-
         meta_prediction = predictor.predict_meta(
             static_prediction,
             dynamic_prediction,
-        )
-
-        stage_timings["meta_prediction_ms"] = round(
-            (time.perf_counter() - stage_start) * 1000, 2
         )
 
     except Exception as exc:
@@ -578,7 +375,7 @@ def analyze_static(message):
         send_error("meta_failed", exc, static_prediction)
         return
 
-    # Stage 9: Final decision.
+    # Stage 8: Final decision.
     threat_classes = set(predictor.THREAT_CLASSES)
     final_label = meta_prediction.get("label")
 
@@ -591,9 +388,7 @@ def analyze_static(message):
         return
 
     final_decision = (
-        "dangerous"
-        if final_label in threat_classes
-        else "benign"
+        "dangerous" if final_label in threat_classes else "benign"
     )
 
     send_message({
@@ -636,39 +431,12 @@ def handle_message(message):
 
 
 def main():
-    global _active_monitor, _active_url, _pending_monitor, _active_stage_timings
-
     while True:
         try:
             message = read_message()
-            pending_monitor = _pending_monitor
-            _pending_monitor = None
 
             if message is None:
-                if pending_monitor is not None:
-                    pending_monitor.stop_without_logging()
                 break
-
-            if (
-                BENCHMARK_MODE
-                and isinstance(message, dict)
-                and message.get("action") == "analyze_static"
-            ):
-                url = message.get("url")
-
-                if isinstance(url, str) and url.strip() and len(url) <= 2048:
-                    _active_monitor = pending_monitor
-                    _active_url = url
-                    _active_stage_timings = {}
-                else:
-                    if pending_monitor is not None:
-                        pending_monitor.stop_without_logging()
-                    _active_monitor = None
-                    _active_url = None
-                    _active_stage_timings = {}
-            else:
-                if pending_monitor is not None:
-                    pending_monitor.stop_without_logging()
 
             response = handle_message(message)
 
@@ -677,10 +445,6 @@ def main():
                 send_message(response)
 
         except Exception as exc:
-            if _pending_monitor is not None:
-                _pending_monitor.stop_without_logging()
-                _pending_monitor = None
-
             print(
                 f"Native Messaging error: {exc}",
                 file=sys.stderr,
