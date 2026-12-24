@@ -12,3 +12,9 @@ scikit-learn==1.9.1
 scipy==1.18.1
 threadpoolctl==3.8.0
 tzdata==2026.6
+requests==2.34.2
+tldextract==5.4.0
+BeautifulSoup4==4.15.0
+lxml==6.2.1
+psutil==7.2.2
+pytest==9.2.0
