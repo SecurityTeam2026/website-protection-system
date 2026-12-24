@@ -97,19 +97,7 @@ function connectToPython(action, payload = {}, onProgress = null) {
                 "validation"
             ];
 
-            const staticDecision = response.static?.decision;
-
-            const staticIsTerminal =
-                response.stage === "static_complete" &&
-                (
-                    staticDecision === "static_only" ||
-                    staticDecision === "high_risk_block_dynamic"
-                );
-
-            if (
-                staticIsTerminal ||
-                terminalStages.includes(response.stage)
-            ) {
+            if (terminalStages.includes(response.stage)) {
                 finish(null, response);
             }
         });
@@ -172,44 +160,73 @@ async function analyzeTab(tabId, url, sendProgress = null) {
         };
     }
 
-    const analysisId = `${tabId}:${Date.now()}`;
+    // Reuse an existing analysis for the same tab and URL.
+    const existing = activeAnalyses.get(tabId);
 
-    activeAnalyses.set(tabId, analysisId);
-
-    try {
-        const response = await connectToPython(
-            "analyze_static",
-            { url },
-            (message) => {
-                if (activeAnalyses.get(tabId) !== analysisId) {
-                    return;
-                }
-
-                if (!protectionEnabled) {
-                    return;
-                }
-
-                if (typeof sendProgress === "function") {
-                    sendProgress(message);
-                }
-            }
-        );
-
-        return response;
-
-    } catch (error) {
-        return {
-            success: false,
-            stage: "companion_error",
-            decision: "unknown",
-            error: error.message
-        };
-
-    } finally {
-        if (activeAnalyses.get(tabId) === analysisId) {
-            activeAnalyses.delete(tabId);
-        }
+    if (existing && existing.url === url) {
+        return existing.promise;
     }
+
+    const analysisId = `${tabId}:${Date.now()}:${Math.random()}`;
+
+    const analysisPromise = (async () => {
+        try {
+            const response = await connectToPython(
+                "analyze_static",
+                { url },
+                (message) => {
+                    const current = activeAnalyses.get(tabId);
+
+                    if (!current || current.id !== analysisId) {
+                        return;
+                    }
+
+                    if (!protectionEnabled) {
+                        return;
+                    }
+
+                    if (typeof sendProgress === "function") {
+                        sendProgress(message);
+                    }
+                }
+            );
+
+            const current = activeAnalyses.get(tabId);
+
+            if (!current || current.id !== analysisId) {
+                return {
+                    success: false,
+                    stage: "superseded",
+                    decision: "unknown"
+                };
+            }
+
+            return response;
+
+        } catch (error) {
+            return {
+                success: false,
+                stage: "companion_error",
+                decision: "unknown",
+                error: error.message
+            };
+
+        } finally {
+            const current = activeAnalyses.get(tabId);
+
+            if (current && current.id === analysisId) {
+                activeAnalyses.delete(tabId);
+            }
+        }
+    })();
+
+    activeAnalyses.set(tabId, {
+        id: analysisId,
+        url,
+        promise: analysisPromise
+    });
+
+    return analysisPromise;
 }
 
 chrome.runtime.onMessage.addListener(
